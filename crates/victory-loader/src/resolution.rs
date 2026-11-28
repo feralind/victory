@@ -1,5 +1,6 @@
 //! The title's output size and render scale (`VICTORY_OUTPUT`,
-//! `VICTORY_RENDER_SCALE`, `VICTORY_FFX_SCALE`, `VICTORY_UPSCALER`; each off
+//! `VICTORY_RENDER_SCALE`, `VICTORY_FFX_SCALE`, `VICTORY_UPSCALER`,
+//! `VICTORY_UI_FIT`; each off
 //! without it): places
 //! in the title's code changed at load, each compared byte for byte first
 //! and left alone, said so, if it differs (another build of the title).
@@ -99,6 +100,26 @@ pub fn asked_upscaler() -> Option<u32> {
     kind
 }
 
+/// `VICTORY_UI_FIT=1,2,3`: choose any of the three UI size probes.
+/// Unset and 0 disable them. A malformed list is rejected in full.
+#[cfg(any(windows, test))]
+fn parse_ui_fit(spec: &str) -> Option<[bool; 3]> {
+    let mut probes = [false; 3];
+    if spec.trim() == "0" {
+        return Some(probes);
+    }
+    for id in spec.split(',') {
+        let index = match id.trim() {
+            "1" => 0,
+            "2" => 1,
+            "3" => 2,
+            _ => return None,
+        };
+        probes[index] = true;
+    }
+    Some(probes)
+}
+
 /// A place to change: its offset in the image and the bytes there
 /// (compared first; the replacement is at most as long).
 pub struct Site {
@@ -112,6 +133,46 @@ pub struct Site {
 pub const SET_SCREEN_SIZE: usize = 0x2478130;
 pub const SCREEN_HEIGHT: usize = 0xa9438d0;
 pub const HEIGHT_CHANGED: usize = 0xd8c3a0;
+
+#[cfg(any(windows, test))]
+const SCREEN_WIDTH: usize = 0xa9438cc;
+
+#[cfg(any(windows, test))]
+const UI_VIEWPORT: Site = Site {
+    at: 0x22b18c7,
+    what: "UI probe 1 viewport fallback dimensions",
+    bytes: &[
+        0x41, 0x8b, 0x0c, 0x24, 0x41, 0x2b, 0x0e, 0x41, 0x8b, 0x45, 0x00, 0x0f, 0x9f, 0xc2, 0x41,
+        0x2b, 0x07, 0x41, 0x0f, 0x9f, 0xc0, 0x44, 0x84, 0xc2, 0x75, 0x10, 0xc5, 0xfa, 0x10, 0x05,
+        0x03, 0x8b, 0xea, 0x03, 0x74, 0x0c, 0xc5, 0xf2, 0x2a, 0xc8, 0xeb, 0x0e, 0xc5, 0xfa, 0x2a,
+        0xc1, 0x75, 0xf4, 0xc5, 0xfa, 0x10, 0x0d, 0xf1, 0x8a, 0xea, 0x03,
+    ],
+};
+
+#[cfg(any(windows, test))]
+const UI_TEXTURE: Site = Site {
+    at: 0x1edc0df,
+    what: "UI probe 2 profile-scaled texture dimensions",
+    bytes: &[
+        0xe8, 0x5c, 0x90, 0x19, 0xfe, 0xc4, 0xe2, 0x7a, 0xf7, 0xeb, 0xe8, 0x52, 0x90, 0x19, 0xfe,
+        0xc4, 0x62, 0x7a, 0xf7, 0x7c, 0x24, 0x70, 0xe8, 0xf6, 0x0c, 0x8e, 0x03, 0xb9, 0x01, 0x00,
+        0x00, 0x00, 0x4c, 0x8d, 0xa4, 0x24, 0x7c, 0x01, 0x00, 0x00, 0xb3, 0x01, 0x31, 0xf6, 0x89,
+        0xc2, 0x45, 0x89, 0xf8, 0x41, 0x89, 0xe9, 0xc6, 0x44, 0x24, 0x30, 0xff, 0x89, 0x4c, 0x24,
+        0x38, 0x89, 0x4c, 0x24, 0x20, 0x4c, 0x89, 0xe1, 0x88, 0x5c, 0x24, 0x40, 0x40, 0x88, 0x74,
+        0x24, 0x28, 0xe8, 0x6f, 0x33, 0x14, 0x03, 0x41, 0x80, 0x4c, 0x24, 0x0d, 0x10, 0x41, 0x80,
+        0x64, 0x24, 0x0b, 0xfe, 0x4c, 0x8b, 0x05, 0xc4, 0x9b, 0x78, 0x05, 0xc5, 0xf8, 0x57, 0xc0,
+        0xb9, 0xad, 0x00, 0xb8, 0x00, 0x31, 0xd2, 0x4d, 0x89, 0xe1, 0x88, 0x5c, 0x24, 0x38, 0x40,
+        0x88, 0x74, 0x24, 0x30, 0x48, 0x89, 0x74, 0x24, 0x28, 0x4c, 0x89, 0x74, 0x24, 0x20, 0xc7,
+        0x44, 0x24, 0x40, 0x00, 0x00, 0x00, 0x00, 0xc4, 0xc1, 0x78, 0x29, 0x06,
+    ],
+};
+
+#[cfg(any(windows, test))]
+const UI_SCALEFORM: Site = Site {
+    at: 0x5b1337b,
+    what: "UI probe 3 Scaleform wrapper dimensions",
+    bytes: &[0x49, 0xbf, 0x00, 0x0f, 0x00, 0x00, 0x70, 0x08, 0x00, 0x00], // mov r15, 2160:3840
+};
 
 /// +0x22434a0 from +0x224352b to +0x2243568: the settings' size handed to
 /// the screen size.
@@ -190,6 +251,93 @@ pub const PICKER: Site = Site {
 /// `rel32` from the end of an instruction at image offset `next` to `to`.
 fn rel(to: usize, next: usize) -> [u8; 4] {
     ((to as i64 - next as i64) as i32).to_le_bytes()
+}
+
+/// Keep positive rectangle extents. For an invalid rectangle use positive
+/// live output dimensions, or use the original fallback while initializing.
+#[cfg(any(windows, test))]
+fn ui_viewport_code() -> Vec<u8> {
+    let at = UI_VIEWPORT.at;
+    let mut c = vec![
+        0x41, 0x8b, 0x0c, 0x24, 0x41, 0x2b, 0x0e, // mov ecx, [r12] ; sub ecx, [r14]
+        0x7e, 0x09, // jle live
+        0x41, 0x8b, 0x45, 0x00, 0x41, 0x2b, 0x07, // mov eax, [r13] ; sub eax, [r15]
+        0x7f, 0x1e, // jg convert
+        0x8b, 0x0d, // live: mov ecx, [screen width]
+    ];
+    c.extend(rel(SCREEN_WIDTH, at + c.len() + 4));
+    c.extend([0x8b, 0x05]); // mov eax, [screen height]
+    c.extend(rel(SCREEN_HEIGHT, at + c.len() + 4));
+    c.extend([
+        0x85, 0xc9, 0x7e, 0x04, 0x85, 0xc0, 0x7f,
+        0x0a, // test width ; jle stock ; test height ; jg convert
+        0xb9, 0x00, 0x0f, 0x00, 0x00, 0xb8, 0x70, 0x08, 0x00, 0x00, // stock: 3840x2160
+        0xc5, 0xfa, 0x2a, 0xc1, 0xc5, 0xf2, 0x2a,
+        0xc8, // convert: width to xmm0, height to xmm1
+    ]);
+    c
+}
+
+/// Size only the +0x7665d08 texture from live output. Use the original
+/// per-profile shifts if either live dimension is nonpositive.
+#[cfg(any(windows, test))]
+fn ui_texture_code() -> Vec<u8> {
+    let at = UI_TEXTURE.at;
+    let mut c = vec![0x44, 0x8b, 0x3d]; // mov r15d, [screen width]
+    c.extend(rel(SCREEN_WIDTH, at + c.len() + 4));
+    c.extend([0x8b, 0x2d]); // mov ebp, [screen height]
+    c.extend(rel(SCREEN_HEIGHT, at + c.len() + 4));
+    c.extend([
+        0x45, 0x85, 0xff, 0x7e, 0x04, // test r15d, r15d ; jle stock
+        0x85, 0xed, 0x7f, 0x11, // test ebp, ebp ; jg format
+        0xe8, // stock: call Series S predicate once for both shifts
+    ]);
+    c.extend(rel(0x75140, at + c.len() + 4));
+    c.extend([
+        0xc4, 0xe2, 0x7a, 0xf7, 0xeb, // sarx ebp, ebx, eax
+        0xc4, 0x62, 0x7a, 0xf7, 0x7c, 0x24, 0x70, // sarx r15d, [rsp+70h], eax
+        0xe8, // format: call the original format getter
+    ]);
+    c.extend(rel(0x57bcdf0, at + c.len() + 4));
+    c.extend([
+        0x31, 0xc9, 0xff, 0xc1, // ecx = 1
+        0x4c, 0x8d, 0xa4, 0x24, 0x7c, 0x01, 0x00, 0x00, // lea r12, [rsp+17ch]
+        0x31, 0xf6, 0x92, // esi = 0 ; xchg eax, edx (edx = format, eax is dead)
+        0x45, 0x89, 0xf8, 0x41, 0x89, 0xe9, // r8d = width ; r9d = height
+        0xc6, 0x44, 0x24, 0x30, 0xff, // [rsp+30h] byte = ffh
+        0x89, 0x4c, 0x24, 0x38, 0x89, 0x4c, 0x24, 0x20, // [rsp+38h] and [rsp+20h] dword = 1
+        0x88, 0x4c, 0x24, 0x40, // [rsp+40h] byte = 1
+        0x48, 0x89, 0x74, 0x24, 0x28, // [rsp+28h] qword = 0
+        0x4c, 0x89, 0xe1, 0xe8, // rcx = r12 ; call original descriptor builder
+    ]);
+    c.extend(rel(0x501f4a0, at + c.len() + 4));
+    c.extend([
+        0x41, 0x80, 0x4c, 0x24, 0x0d, 0x10, 0x41, 0x80, 0x64, 0x24, 0x0b,
+        0xfe, // original descriptor flags
+        0x4c, 0x8b, 0x05, // mov r8, [previous texture]
+    ]);
+    c.extend(rel(0x7665d08, at + c.len() + 4));
+    // The descriptor builder only reads its stack args. Reuse [rsp+28h]
+    // (zero qword) and [rsp+38h] (low byte one) for the allocation call.
+    c.extend([
+        0xc5, 0xf8, 0x57, 0xc0, // vxorps xmm0, xmm0, xmm0
+        0xb9, 0xad, 0x00, 0xb8, 0x00, 0x31, 0xd2, 0x4d, 0x89,
+        0xe1, // original rcx, rdx, r9 args
+        0x40, 0x88, 0x74, 0x24, 0x30, 0x4c, 0x89, 0x74, 0x24,
+        0x20, // [rsp+30h] byte = 0 ; [rsp+20h] = r14
+        0x89, 0x74, 0x24, 0x40, 0xc4, 0xc1, 0x78, 0x29,
+        0x06, // [rsp+40h] dword = 0 ; original xmm0 store
+    ]);
+    c
+}
+
+/// Load the same packed width/height pair used by both wrapper calls.
+#[cfg(any(windows, test))]
+fn ui_scaleform_code() -> Vec<u8> {
+    let mut c = vec![0x4c, 0x8b, 0x3d]; // mov r15, [screen width and height]
+    c.extend(rel(SCREEN_WIDTH, UI_SCALEFORM.at + c.len() + 4));
+    c.extend([0x0f, 0x1f, 0x00]); // 3-byte nop
+    c
 }
 
 /// What goes at [`OUTPUT`] for `width` x `height` (the same length).
@@ -313,6 +461,41 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     if let Some(kind) = asked_upscaler() {
         asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
     }
+    match std::env::var("VICTORY_UI_FIT") {
+        Ok(spec) => {
+            if let Some([viewport, texture, scaleform]) = parse_ui_fit(&spec) {
+                if viewport {
+                    asked.push((
+                        &UI_VIEWPORT,
+                        ui_viewport_code(),
+                        "live output fallback".into(),
+                    ));
+                }
+                if texture {
+                    asked.push((
+                        &UI_TEXTURE,
+                        ui_texture_code(),
+                        "live output texture size".into(),
+                    ));
+                }
+                if scaleform {
+                    asked.push((
+                        &UI_SCALEFORM,
+                        ui_scaleform_code(),
+                        "live output wrapper size".into(),
+                    ));
+                }
+            } else {
+                eprintln!(
+                    "VIctory: VICTORY_UI_FIT={spec}: expected 0 or a comma-separated list of 1, 2, 3"
+                );
+            }
+        }
+        Err(std::env::VarError::NotPresent) => (),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!("VIctory: VICTORY_UI_FIT: expected 0 or a comma-separated list of 1, 2, 3")
+        }
+    }
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.
         let done = unsafe { write(base, size, site, &code) };
@@ -329,6 +512,59 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_fit_switch_selects_a_set_of_probes() {
+        assert_eq!(parse_ui_fit("0"), Some([false, false, false]));
+        assert_eq!(parse_ui_fit("1"), Some([true, false, false]));
+        assert_eq!(parse_ui_fit("2"), Some([false, true, false]));
+        assert_eq!(parse_ui_fit("3"), Some([false, false, true]));
+        assert_eq!(parse_ui_fit(" 3, 1, 3 "), Some([true, false, true]));
+        assert_eq!(parse_ui_fit("1,2,3"), Some([true; 3]));
+        for bad in ["", "1,", ",3", "1,,2", "1,4", "0,1", "12"] {
+            assert_eq!(parse_ui_fit(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn ui_probe_codes_fit_their_sites_and_keep_their_targets() {
+        let target = |site: &Site, code: &[u8], end: usize| {
+            (site.at + end) as i64
+                + i64::from(i32::from_le_bytes(code[end - 4..end].try_into().unwrap()))
+        };
+        let branch = |code: &[u8], at: usize| (code[at], at + 2 + usize::from(code[at + 1]));
+
+        let viewport = ui_viewport_code();
+        assert_eq!(viewport.len(), UI_VIEWPORT.bytes.len());
+        assert_eq!(target(&UI_VIEWPORT, &viewport, 24), SCREEN_WIDTH as i64);
+        assert_eq!(target(&UI_VIEWPORT, &viewport, 30), SCREEN_HEIGHT as i64);
+        assert_eq!(branch(&viewport, 7), (0x7e, 18)); // invalid rectangle to live
+        assert_eq!(branch(&viewport, 16), (0x7f, 48)); // valid rectangle to conversion
+        assert_eq!(branch(&viewport, 32), (0x7e, 38)); // invalid live width to stock
+        assert_eq!(branch(&viewport, 36), (0x7f, 48)); // valid live height to conversion
+
+        let texture = ui_texture_code();
+        assert_eq!(texture.len(), UI_TEXTURE.bytes.len());
+        assert_eq!(UI_TEXTURE.at + texture.len(), 0x1edc172);
+        assert_eq!(target(&UI_TEXTURE, &texture, 7), SCREEN_WIDTH as i64);
+        assert_eq!(target(&UI_TEXTURE, &texture, 13), SCREEN_HEIGHT as i64);
+        assert_eq!(branch(&texture, 16), (0x7e, 22)); // invalid live width to stock
+        assert_eq!(branch(&texture, 20), (0x7f, 39)); // valid live height to the format getter
+        for (end, expected) in [
+            (27, 0x75140),
+            (44, 0x57bcdf0),
+            (95, 0x501f4a0),
+            (114, 0x7665d08),
+        ] {
+            assert_eq!(target(&UI_TEXTURE, &texture, end), expected);
+        }
+
+        let scaleform = ui_scaleform_code();
+        assert_eq!(scaleform.len(), UI_SCALEFORM.bytes.len());
+        assert_eq!(SCREEN_WIDTH + 4, SCREEN_HEIGHT);
+        assert_eq!(scaleform[..3], [0x4c, 0x8b, 0x3d]);
+        assert_eq!(target(&UI_SCALEFORM, &scaleform, 7), SCREEN_WIDTH as i64);
+    }
 
     #[test]
     fn switches_parse() {
