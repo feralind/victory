@@ -9308,7 +9308,9 @@ impl Batch {
 
     /// Keep allocation room for the next submission on this thread.
     fn give_back(mut self) {
-        let Self { refreshes, index, textures, due, placed, fill_mirrors, fills, trace_fills, ahead, front } = &mut self;
+        // `epochs_ahead` stays: a snapshot keyed by the journal's version, re-captured whenever that moved.
+        let Self { refreshes, index, textures, due, placed, fill_mirrors, fills, trace_fills, ahead, front, epochs_ahead: _ } =
+            &mut self;
         const KEPT_ROOM: usize = 1 << 16;
         macro_rules! clear {
             ($($field:ident),+ $(,)?) => {
