@@ -5,7 +5,7 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -2607,6 +2607,8 @@ enum Step {
 struct Deferred {
     trace_list: fill_trace::ListId,
     trace_declarations: Vec<fill_trace::Declaration>,
+    /// This recording's explicit writes, ready at Close.
+    card_writes: Option<CardWrites>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -2686,6 +2688,7 @@ impl Drop for Deferred {
         }
         // A card-side fill can hold another reference in this recording's steps.
         self.copies.clear();
+        self.card_writes = None;
         for (chunk, size, kind) in self.pooled_uploads.drain(..) {
             if references(&chunk.buffer) == 1 {
                 let rejected = kind.spare().lock().unwrap_or_else(|e| e.into_inner()).give(chunk, size, UPLOAD_SPARE_LIMIT);
@@ -4124,6 +4127,14 @@ fn late_line(frames: f64) {
         );
     }
     card_steps::log(frames);
+    if card_prep_stats() {
+        let v = CARD_PREP.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+        tracing::info!(
+            "card prep plan per frame: {:.1} closes ({:.3} ms), {:.1} cached list uses, {:.1} fallback list uses, \
+             {:.1} prejoined prepares, {:.3} ms lane declarations, {:.3} dirty gather, {:.3} upload record/send, {:.3} compare plan/record",
+            v[0], v[1] / 1000.0, v[2], v[3], v[4], v[5] / 1000.0, v[6] / 1000.0, v[7] / 1000.0, v[8] / 1000.0,
+        );
+    }
     crate::port::log(frames);
     crate::port_cbv::log(frames);
     crate::watch::port_guard_line(frames);
@@ -4290,30 +4301,108 @@ fn declare_once() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_DECLARE_ONCE").map_or(true, |v| v != "0"))
 }
 
-/// The ranges the shaders of `runs` may write, per host copy, as declared.
-/// One list's lock at a time: a submission may name a list twice.
-fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
-    let mut back: Vec<Declared> = Vec::new();
-    // Where each copy is in it, and the ranges seen: dispatches declare the
-    // same ranges thousands of times a frame.
-    let mut places: ByCopy<usize> = ByCopy::default();
-    let mut seen = std::collections::HashSet::<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>::default();
-    for list in runs {
-        for step in &list.deferred().copies {
+struct CardWrites {
+    exact: Vec<Declared>,
+    joined: Vec<Declared>,
+}
+
+fn card_prep_plan() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_PREP_PLAN"))
+}
+
+fn card_prep_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| card_prep_plan() || crate::switch::on("VICTORY_CARD_PREP_STATS"))
+}
+
+// Closes, close time, cached list uses, fallback list uses, prejoined
+// submissions, lane declaration time, dirty gather, upload record/send
+// excluding packing, and compare planning/recording.
+static CARD_PREP: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+fn card_prep_time(i: usize, began: Option<std::time::Instant>) {
+    if let Some(began) = began {
+        CARD_PREP[i].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+}
+
+fn join_card_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.sort_unstable();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (from, to) in ranges {
+        match spans.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => spans.push((from, to)),
+        }
+    }
+    spans
+}
+
+#[derive(Default)]
+struct CardDeclarations {
+    groups: Vec<Declared>,
+    places: ByCopy<usize>,
+    seen: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+}
+
+impl CardDeclarations {
+    fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, from: usize, to: usize) {
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        if self.seen.insert((key, from, to)) {
+            let i = *self.places.entry(key).or_insert_with(|| {
+                self.groups.push((shadow.clone(), Vec::new()));
+                self.groups.len() - 1
+            });
+            self.groups[i].1.push((from, to));
+        }
+    }
+
+    fn take_steps(&mut self, steps: &[Step]) {
+        for step in steps {
             if let Step::GpuWrite(shadow, address, len, _) = step {
-                let key = std::sync::Arc::as_ptr(shadow) as usize;
-                if !seen.insert((key, *address, *len)) {
-                    continue;
-                }
-                let i = *places.entry(key).or_insert_with(|| {
-                    back.push((shadow.clone(), Vec::new()));
-                    back.len() - 1
-                });
-                back[i].1.push((*address, *address + *len));
+                self.add(shadow, *address, *address + *len);
             }
         }
     }
-    back
+}
+
+/// The ranges the shaders of `runs` may write, per host copy, as declared.
+/// One list's lock at a time: a submission may name a list twice.
+fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
+    let mut writes = CardDeclarations::default();
+    for list in runs {
+        let deferred = list.deferred();
+        if let Some(cached) = &deferred.card_writes {
+            CARD_PREP[2].fetch_add(1, Ordering::Relaxed);
+            for (shadow, ranges) in &cached.exact {
+                for &(from, to) in ranges {
+                    writes.add(shadow, from, to);
+                }
+            }
+        } else {
+            if card_prep_stats() {
+                CARD_PREP[3].fetch_add(1, Ordering::Relaxed);
+            }
+            writes.take_steps(&deferred.copies);
+        }
+    }
+    writes.groups
+}
+
+fn card_declarations(runs: &[&HostList], picked: &crate::picked::Ranges) -> (Vec<Declared>, Option<Vec<Declared>>) {
+    if card_prep_plan()
+        && let [list] = runs
+        && let Some(writes) = &list.deferred().card_writes
+    {
+        CARD_PREP[2].fetch_add(1, Ordering::Relaxed);
+        if picked.written.is_empty() || !crate::picked::lands() {
+            CARD_PREP[4].fetch_add(1, Ordering::Relaxed);
+            return (writes.exact.clone(), Some(writes.joined.clone()));
+        }
+        return (writes.exact.clone(), None);
+    }
+    (declared_writes(runs), None)
 }
 
 /// The walls trace (`VICTORY_WALLS_TRACE=1` or `2`; off by default): log
@@ -4747,14 +4836,26 @@ impl Host {
     /// `relay`).
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
-    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
+    fn card_before(
+        &self,
+        declared: &[Declared],
+        joined: Option<Vec<Declared>>,
+        picked: &crate::picked::Ranges,
+        flown: bool,
+    ) -> Option<CardPlan> {
         use std::sync::Arc;
         if !crate::shadow::cards() {
             return None;
         }
         // The ranges this submission's shaders may write, per copy.
-        let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
-        let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
+        let prejoined = joined.is_some();
+        let declared = if let Some(mut joined) = joined {
+            joined.retain(|(shadow, _)| shadow.carded());
+            joined
+        } else {
+            let declared = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
+            if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared }
+        };
         // (Of a copy with a declared range here, that says it.)
         let looked: Vec<&crate::picked::Range> =
             picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).collect();
@@ -4769,7 +4870,9 @@ impl Host {
             None => 0,
         };
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
+        let gather = card_prep_stats().then(std::time::Instant::now);
         let mut dirty = crate::shadow::card_dirty(sent_as);
+        card_prep_time(6, gather);
         gathering.end();
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
             return None;
@@ -4798,6 +4901,7 @@ impl Host {
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
+        let recording = card_prep_stats().then(std::time::Instant::now);
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
@@ -4925,7 +5029,9 @@ impl Host {
             }
             used.push((false, sync));
         }
+        card_prep_time(7, recording);
         drop(order);
+        let compare = card_prep_stats().then(std::time::Instant::now);
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
@@ -4939,16 +5045,8 @@ impl Host {
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
         let mut at = work.taken;
-        for (shadow, ranges) in &declared {
-            let mut sorted = ranges.clone();
-            sorted.sort_unstable();
-            let mut spans: Vec<(usize, usize)> = Vec::new();
-            for (from, to) in sorted {
-                match spans.last_mut() {
-                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                    _ => spans.push((from, to)),
-                }
-            }
+        for (shadow, ranges) in declared {
+            let spans = if prejoined { ranges } else { join_card_ranges(ranges) };
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             for (from, to) in spans {
                 let Some(span) = shadow.card_span(from, to) else {
@@ -5033,6 +5131,7 @@ impl Host {
             plan.lists.push((true, check));
         }
         work.out += 1;
+        card_prep_time(8, compare);
         Some(plan)
     }
 
@@ -6309,13 +6408,15 @@ impl Host {
         for (shadow, at, len) in &picked.written {
             shadow.writing(*at, *len);
         }
-        let declared = declared_writes(runs);
+        let declaring = card_prep_stats().then(std::time::Instant::now);
+        let (declared, joined) = card_declarations(runs, &picked);
+        card_prep_time(5, declaring);
         let fill_producers = if late && fill_stage::on() {
             fill_stage::producers(runs, std::mem::take(&mut batch.fill_mirrors), &picked.written)
         } else {
             Vec::new()
         };
-        let card = self.card_before(&declared, &picked, flown);
+        let card = self.card_before(&declared, joined, &picked, flown);
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
@@ -6972,6 +7073,17 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
+        if card_prep_plan() {
+            let began = std::time::Instant::now();
+            let mut deferred = self.deferred();
+            let mut writes = CardDeclarations::default();
+            writes.take_steps(&deferred.copies);
+            let exact = writes.groups;
+            let joined = exact.iter().map(|(shadow, ranges)| (shadow.clone(), join_card_ranges(ranges.clone()))).collect();
+            deferred.card_writes = Some(CardWrites { exact, joined });
+            CARD_PREP[0].fetch_add(1, Ordering::Relaxed);
+            card_prep_time(1, Some(began));
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -7912,6 +8024,7 @@ impl HostList {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if ordered_copy || deferred.gpu_written.insert(key) || !declare_once() {
+            deferred.card_writes = None;
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len, ordered_copy));
         }
     }

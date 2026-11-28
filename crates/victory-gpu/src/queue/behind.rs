@@ -94,6 +94,10 @@ pub(super) trait Work: Send {
     fn mark_folded_early() -> bool {
         true
     }
+    /// An earlier mark, taken after submit and after all translations.
+    fn translated_mark(&self) -> u64 {
+        0
+    }
     /// A mark taken when a wait goes or is taken along (on our thread): a
     /// round that begins after.
     fn mark_later() -> u64 {
@@ -308,10 +312,15 @@ impl<W: Work> Lane<W> {
     /// The parts of `entry`, which stands for them, in place `at`.
     fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
         let (number, queue, runs, mark) = (entry.number, entry.queue, usize::from(entry.what.runs()), entry.mark);
+        let translated = entry.what.translated_mark();
         let parts = entry.what.unfold();
         // A translated list can materialize a heap that an earlier round
-        // could not see. Mark it now, after the translation finished.
-        let mark = if !W::mark_folded_early() && parts.iter().any(W::runs) { W::mark_now() } else { mark };
+        // could not see. Use a mark taken after translation finished.
+        let mark = if !W::mark_folded_early() && parts.iter().any(W::runs) {
+            if translated == 0 { W::mark_now() } else { mark.max(translated) }
+        } else {
+            mark
+        };
         state.runs -= runs;
         state.runs += parts.iter().filter(|p| p.runs()).count();
         for (i, what) in parts.into_iter().enumerate() {
@@ -460,7 +469,7 @@ enum Job {
     Run(usize, Vec<crate::list::Detached>, Vec<usize>),
     /// A submission whose lists are being translated ([`crate::list::thin`]):
     /// the parts of it are known when they are.
-    Lists(usize, Recordings),
+    Lists(usize, Recordings, Option<std::sync::Arc<crate::list::thin::SubmitHeapRound>>),
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
     /// begin in the order, and the signals given behind them.
     Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>),
@@ -492,7 +501,7 @@ impl Work for Job {
         match self {
             &Job::Wait(fence, value) => Some(Ask::Wait(fence, value)),
             Job::Value(wait) => Some(Ask::Value(*wait)),
-            Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
+            Job::Lists(_, lists, _) => Some(Ask::Lists(lists.clone())),
             _ => None,
         }
     }
@@ -502,7 +511,7 @@ impl Work for Job {
     }
 
     fn unfold(self) -> Vec<Self> {
-        let Job::Lists(queue, recordings) = self else {
+        let Job::Lists(queue, recordings, _) = self else {
             return vec![self];
         };
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
@@ -527,6 +536,15 @@ impl Work for Job {
 
     fn mark_folded_early() -> bool {
         !crate::port_journal::desc_sync_at_submit()
+    }
+
+    fn translated_mark(&self) -> u64 {
+        let Job::Lists(_, _, Some(round)) = self else {
+            return 0;
+        };
+        let mark = round.mark();
+        DESC_READY[usize::from(mark == 0)].fetch_add(1, Relaxed);
+        mark
     }
 
     fn mark_later() -> u64 {
@@ -844,6 +862,13 @@ pub(super) fn drain() {
     STATS[DRAINS].fetch_add(1, Relaxed);
 }
 
+static DESC_READY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn desc_ready_round() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::port_journal::desc_sync_at_submit() && crate::switch::on("VICTORY_DESC_READY_ROUND"))
+}
+
 /// A submission of `lists` to queue `this`.
 pub(super) fn submit(this: This, lists: &[This]) {
     let queue = this as usize;
@@ -855,7 +880,8 @@ pub(super) fn submit(this: This, lists: &[This]) {
         let before = QUEUED.fetch_add(1, Relaxed);
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);
-        LANE.push(queue, [Job::Lists(queue, recordings)]);
+        let round = desc_ready_round().then(|| crate::list::thin::SubmitHeapRound::ask_on_close(&recordings));
+        LANE.push(queue, [Job::Lists(queue, recordings, round)]);
         room(before + 1);
         return;
     }
@@ -958,6 +984,10 @@ pub(super) fn present(
 pub(super) fn line(frames: f64) {
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
     let ms = |i: usize| s[i] / 1000.0 / frames;
+    if desc_ready_round() {
+        let [early, fallback] = DESC_READY.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames.max(1.0));
+        tracing::info!("descriptor readiness rounds per frame: {early:.1} translated marks, {fallback:.1} unfold fallbacks");
+    }
     tracing::info!(
         "submissions prepared by a thread of ours, per frame (VICTORY_ASYNC_SUBMIT): {:.1} in {:.1} presents, {:.1} in the line \
          when one was added (at most {:.0}); that thread worked {:.1} ms; threads of the title waited {:.1} ms for room in the \
@@ -989,7 +1019,7 @@ mod tests {
         /// Stands until the fence has the value.
         Wait(usize, u64),
         Run(&'static str, Log),
-        Folded(&'static str, Log),
+        Folded(&'static str, Log, u64),
         /// Runs once the gate is open: a submission that takes long.
         Slow(&'static str, Log, Arc<(Mutex<bool>, Condvar)>),
         Signal(usize, u64, Log),
@@ -1020,7 +1050,7 @@ mod tests {
         }
         fn unfold(self) -> Vec<Self> {
             match self {
-                T::Folded(name, log) => vec![T::Run(name, log)],
+                T::Folded(name, log, _) => vec![T::Run(name, log)],
                 job => vec![job],
             }
         }
@@ -1075,6 +1105,12 @@ mod tests {
         fn mark_folded_early() -> bool {
             MARK_FOLDED_EARLY.get()
         }
+        fn translated_mark(&self) -> u64 {
+            match self {
+                T::Folded(_, _, mark) => *mark,
+                _ => 0,
+            }
+        }
         fn mark_later() -> u64 {
             LATER.get()
         }
@@ -1100,12 +1136,13 @@ mod tests {
 
     #[test]
     fn a_folded_submission_can_request_its_round_after_translation() {
-        for (early, expected) in [(true, 2), (false, 6)] {
+        for (early, translated, floor, expected) in [(true, 0, 0, 2), (false, 0, 0, 6), (false, 4, 0, 4), (false, 4, 7, 7)] {
             let lane = Lane::new();
             let log: Log = Default::default();
             MARK_FOLDED_EARLY.set(early);
             NOW.set(2);
-            lane.push(3, [T::Folded("translated", log)]);
+            lane.lock().raise(3, floor);
+            lane.push(3, [T::Folded("translated", log, translated)]);
             NOW.set(6);
             lane.step(u64::MAX);
             lane.step(u64::MAX);

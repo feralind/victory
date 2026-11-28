@@ -29,7 +29,7 @@
 
 use super::*;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::descriptor::RtvRecord;
@@ -198,9 +198,46 @@ struct Inner {
     back: usize,
     /// That list was closed by the stream.
     closed: bool,
+    /// Submissions that need a descriptor round after this list is closed.
+    heap_rounds: Vec<Arc<SubmitHeapRound>>,
     /// A thread translates a chunk of it, or holds it ([`with_back_now`]):
     /// no other one may.
     translating: bool,
+}
+
+/// One request for each submitted group of thin recordings. The last
+/// translation to finish (or the submitting thread for ready lists) requests it.
+pub(crate) struct SubmitHeapRound {
+    remaining: AtomicUsize,
+    mark: AtomicU64,
+}
+
+impl SubmitHeapRound {
+    pub(crate) fn ask_on_close(recordings: &[Arc<Recording>]) -> Arc<Self> {
+        let round = Arc::new(Self {
+            remaining: AtomicUsize::new(recordings.len()),
+            mark: AtomicU64::new(0),
+        });
+        for recording in recordings {
+            let mut inner = held(&recording.inner);
+            if recording.done() {
+                round.closed();
+            } else {
+                inner.heap_rounds.push(round.clone());
+            }
+        }
+        round
+    }
+
+    fn closed(&self) {
+        if self.remaining.fetch_sub(1, AcqRel) == 1 {
+            self.mark.store(crate::descriptor::round_after_now(), Release);
+        }
+    }
+
+    pub(crate) fn mark(&self) -> u64 {
+        self.mark.load(Acquire)
+    }
 }
 
 impl Recording {
@@ -263,6 +300,11 @@ impl Recording {
             if closed {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
+                // A translated submission's mark is available before the lane
+                // sees the last recording ready.
+                for round in inner.heap_rounds.drain(..) {
+                    round.closed();
+                }
                 self.done.store(true, Release);
                 self.moved.notify_all();
                 drop(inner);
