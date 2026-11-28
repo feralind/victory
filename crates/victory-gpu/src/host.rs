@@ -3478,6 +3478,14 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
             }
         }
     }
+    stale_of(spans, scanning)
+}
+
+/// Check the recorded refresh spans against the current journal and flights.
+fn stale_of(
+    mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    scanning: std::time::Instant,
+) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
     if late_exact() {
         // The title's bytes are put in beside the flights' writes; a
         // settle is still due where that could not be done. At most this
@@ -4161,7 +4169,10 @@ mod panel;
 mod place;
 pub(crate) mod rec;
 mod send;
+mod submit_walk;
 mod upq;
+
+use submit_walk::{Ask, Walk};
 
 /// Whether what goes up to copies in the card's memory goes from memory of
 /// its own (`send::own`).
@@ -5987,7 +5998,7 @@ impl Host {
     fn settle_stale(
         &self,
         submitted: &mut u64,
-        runs: &[&HostList],
+        rescan: impl Fn() -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
         mut stale: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
         ranges: &[(usize, usize)],
     ) {
@@ -5997,7 +6008,7 @@ impl Host {
                 blame_stale(&stale);
                 relay_wait(WHY_STALE, |_| stale.iter().all(|(shadow, from, to)| !shadow.writes_pending_in(*from, *to)));
                 crate::watch::ask_once(ranges);
-                stale = stale_under_flights(runs);
+                stale = rescan();
                 if stale.is_empty() {
                     return;
                 }
@@ -6045,6 +6056,8 @@ impl Host {
         let mut fill_plan = None;
         let mut front_plan = None;
         let mut ask_ranges = None;
+        let one_walk = submit_walk::on();
+        let mut walk = None;
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else if own.is_none() && gated.is_empty() {
@@ -6067,11 +6080,21 @@ impl Host {
                     // These plans only inspect recorded metadata. Asking the watch,
                     // refreshing bytes and synchronizing heaps still follow landing.
                     stage.next("submit: planning ahead of a learned-fill wait");
-                    if crate::watch::once() {
-                        ask_ranges = Some(plan_refresh_ask(runs));
-                    }
-                    if refresh_front() {
-                        front_plan = Some(Batch::plan_front(runs, parts));
+                    if one_walk {
+                        // Only an untaken fill reaches this branch, so no card
+                        // list will be prepended after the wait.
+                        debug_assert!(own.is_none());
+                        let ask = if crate::watch::once() { Ask::AfterWait } else { Ask::None };
+                        let mut gathered = Walk::gather(runs, parts, ask, true, |_, _| false);
+                        front_plan = gathered.take_front_plan(parts);
+                        walk = Some(gathered);
+                    } else {
+                        if crate::watch::once() {
+                            ask_ranges = Some(plan_refresh_ask(runs));
+                        }
+                        if refresh_front() {
+                            front_plan = Some(Batch::plan_front(runs, parts));
+                        }
                     }
                     stage.next("submit: waiting for learned-fill producers");
                     plan.wait(runs);
@@ -6160,7 +6183,7 @@ impl Host {
         // a timing run to time each on its own (`VICTORY_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
         let mut marks: Vec<(usize, crate::copystat::Timed)> = Vec::with_capacity(2 * runs.len() + 3);
-        let mut batch = Batch::default();
+        let mut batch = if one_walk { Batch::reused() } else { Batch::default() };
         #[cfg(feature = "diagnostics")]
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
@@ -6169,10 +6192,22 @@ impl Host {
         let mut settled = std::time::Duration::ZERO;
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
-        if crate::watch::once() {
-            let ranges = match ask_ranges {
-                Some(ranges) => ranges.into_values().filter_map(|(shadow, range)| shadow.asked_ahead().then_some(range)).collect(),
-                None => refresh_ask_ranges(runs),
+        let ask_once = crate::watch::once();
+        if one_walk && walk.is_none() {
+            let ask = if ask_once { Ask::Now } else { Ask::None };
+            walk = Some(Walk::gather(runs, &parts, ask, behind, |list, i| {
+                own.as_ref().is_some_and(|own| own.takes(list, i))
+            }));
+        }
+        let stale_under = || match &walk {
+            Some(walk) => walk.stale(),
+            None => stale_under_flights(runs),
+        };
+        if ask_once {
+            let ranges = match (&walk, ask_ranges) {
+                (Some(walk), _) => walk.ask_ranges(),
+                (None, Some(ranges)) => ranges.into_values().filter_map(|(shadow, range)| shadow.asked_ahead().then_some(range)).collect(),
+                (None, None) => refresh_ask_ranges(runs),
             };
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
@@ -6191,13 +6226,13 @@ impl Host {
                     upcheck::reads(runs);
                 }
             }
-            let stale = if behind { stale_under_flights(runs) } else { Vec::new() };
+            let stale = if behind { stale_under() } else { Vec::new() };
             if !stale.is_empty() {
                 let settling = std::time::Instant::now();
-                self.settle_stale(&mut submitted, runs, stale, &ranges);
+                self.settle_stale(&mut submitted, stale_under, stale, &ranges);
                 settled += settling.elapsed();
             }
-        } else if behind && !stale_under_flights(runs).is_empty() {
+        } else if behind && !stale_under().is_empty() {
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_STALE);
             settled += settling.elapsed();
@@ -6207,7 +6242,13 @@ impl Host {
         // What flights in the air may write.
         let air = line().written.clone();
         stage.next("submit: refreshes ahead of writes");
-        if refresh_front() {
+        if let Some(mut walk) = walk {
+            if let Some(plan) = front_plan.or_else(|| walk.take_front_plan(&parts)) {
+                batch.refresh_spans(plan);
+            } else {
+                walk.refresh_ahead(&mut batch);
+            }
+        } else if refresh_front() {
             batch.refresh_spans(front_plan.unwrap_or_else(|| Batch::plan_front(runs, &parts)));
         } else if ahead_of_writes() {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
@@ -6279,6 +6320,9 @@ impl Host {
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
+        }
+        if one_walk {
+            batch.give_back();
         }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             #[cfg(feature = "diagnostics")]
@@ -8731,6 +8775,10 @@ struct Batch {
     front: bool,
 }
 
+thread_local! {
+    static KEPT_BATCH: std::cell::Cell<Option<Batch>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether the copies that a submission's shaders write are brought up to
 /// date together, on several threads, ahead of its steps
 /// (`VICTORY_REFRESH_AHEAD=0`: each before the step that gives it to them).
@@ -8812,6 +8860,11 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
 /// Steps of a submission's lists from which [`Batch::refresh_front`] makes
 /// each list's part beside the submitting thread (renderer port #6).
 const WIDE_PLAN_STEPS: usize = 4096;
+
+fn wide_front(runs: &[&HostList]) -> bool {
+    let steps: usize = runs.iter().map(|list| list.deferred().copies.len()).sum();
+    crate::watch::port_guard_plan() && runs.len() >= 2 && steps >= WIDE_PLAN_STEPS
+}
 
 /// One list's part of [`front_spans`] (renderer port #6, [`list_front`]).
 #[derive(Default)]
@@ -8979,6 +9032,7 @@ mod front_tests {
 }
 
 /// What a step is to the copies' refreshes, for [`written_spans`].
+#[derive(Clone, Copy)]
 enum Touch {
     /// A refresh of a copy (by address), from, to.
     Refresh(usize, usize, usize),
@@ -9129,6 +9183,29 @@ fn coalesce_watch_reads() -> bool {
 const WATCH_READ_CHUNK: usize = 8;
 
 impl Batch {
+    fn reused() -> Self {
+        KEPT_BATCH.take().unwrap_or_default()
+    }
+
+    /// Keep allocation room for the next submission on this thread.
+    fn give_back(mut self) {
+        let Self { refreshes, index, textures, due, placed, fill_mirrors, fills, trace_fills, ahead, front } = &mut self;
+        const KEPT_ROOM: usize = 1 << 16;
+        macro_rules! clear {
+            ($($field:ident),+ $(,)?) => {
+                $(
+                    $field.clear();
+                    if $field.capacity() > KEPT_ROOM {
+                        *$field = Default::default();
+                    }
+                )+
+            };
+        }
+        clear!(refreshes, index, textures, due, placed, fill_mirrors, fills, trace_fills, ahead);
+        *front = false;
+        KEPT_BATCH.set(Some(self));
+    }
+
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
@@ -9216,8 +9293,7 @@ impl Batch {
         // joined here in order (`list_front`, `join_fronts`): one submission
         // a frame has most of the frame's steps, 3-6 ms of this alone (run
         // guard-4).
-        let steps: usize = runs.iter().map(|list| list.deferred().copies.len()).sum();
-        if crate::watch::port_guard_plan() && runs.len() >= 2 && steps >= WIDE_PLAN_STEPS {
+        if wide_front(runs) {
             #[derive(Clone, Copy)]
             struct Lists(*const *const HostList, usize);
             // SAFETY: the lists outlive the call, which waits for every job.
@@ -9400,6 +9476,10 @@ impl Batch {
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
+        self.refresh_ahead_spans(due);
+    }
+
+    fn refresh_ahead_spans(&mut self, due: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) {
         for (shadow, from, to) in &due {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
