@@ -304,7 +304,8 @@ impl GraphicsState {
         let mut next = [0u32; 32];
         self.inputs
             .iter()
-            .map(|e| {
+            .enumerate()
+            .map(|(_index, e)| {
                 let slot = e.InputSlot.min(31) as usize;
                 let format = e.Format.0 as u32;
                 let bytes = crate::resource::element(format).map_or(0, |(b, _)| b as u32);
@@ -325,6 +326,12 @@ impl GraphicsState {
                     offset,
                     format,
                     per_instance: e.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
+                    #[cfg(feature = "diagnostics")]
+                    position: crate::ui_diag::dump_on() && e.SemanticIndex == 0
+                        && self.names.get(_index).is_some_and(|name| {
+                            let bytes = name.to_bytes();
+                            bytes.eq_ignore_ascii_case(b"POSITION") || bytes.eq_ignore_ascii_case(b"SV_POSITION")
+                        }),
                 }
             })
             .collect()
@@ -338,6 +345,8 @@ pub(crate) struct Input {
     pub(crate) offset: u32,
     pub(crate) format: u32,
     pub(crate) per_instance: bool,
+    #[cfg(feature = "diagnostics")]
+    pub(crate) position: bool,
 }
 
 /// The console's own primitive topology types.

@@ -277,6 +277,7 @@ fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) 
     if victory_hle::modules::fidelityfx::serving() {
         crate::title_patch::apply(image)?;
     }
+    victory_hle::start_ui_diagnostics(image.base(), image.info().size_of_image as usize);
     victory_loader::dump_stacks_on_schedule();
     victory_loader::profile_on_schedule(victory_hle::frame_phase);
     victory_hle::modules::audio::capture::start();

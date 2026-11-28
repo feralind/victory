@@ -366,6 +366,24 @@ pub(crate) fn busiest() -> String {
     all.iter().take(16).map(of).collect::<Vec<_>>().join(", ")
 }
 
+/// Instruction bytes for the store decoder, including when only the end
+/// of the current code page is readable.
+fn store_bytes(rip: usize, code: &mut [u8; 15]) -> bool {
+    // (To the end of the page if the next is not there.)
+    let left = 4096 - rip % 4096;
+    crate::host::read_into(rip as *const u8, code) || {
+        let n = left.min(15);
+        n < 15 && crate::host::read_into(rip as *const u8, &mut code[..n])
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn store_span(context: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> Option<(usize, usize)> {
+    let mut code = [0u8; 15];
+    let store = store_bytes(context.Rip as usize, &mut code).then(|| decode::store(&code, context))??;
+    Some((store.at, store.at.checked_add(store.size)?))
+}
+
 /// Does the store that faulted at `at`, a byte of a guarded block, beside the
 /// guards; `false` if it is to open the block (and nothing was done).
 pub(crate) fn store(context: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTEXT, at: usize) -> bool {
@@ -376,13 +394,7 @@ pub(crate) fn store(context: &mut windows_sys::Win32::System::Diagnostics::Debug
     let site = site(rip);
     let counts = site.load(Relaxed);
     let mut code = [0u8; 15];
-    // (To the end of the page if the next is not there.)
-    let left = 4096 - rip % 4096;
-    let there = crate::host::read_into(rip as *const u8, &mut code) || {
-        let n = left.min(15);
-        n < 15 && crate::host::read_into(rip as *const u8, &mut code[..n])
-    };
-    let Some(store) = there.then(|| decode::store(&code, context)).flatten() else {
+    let Some(store) = store_bytes(rip, &mut code).then(|| decode::store(&code, context)).flatten() else {
         add(4);
         return false;
     };

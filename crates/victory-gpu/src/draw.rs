@@ -112,6 +112,9 @@ impl TableGroup {
     }
 }
 
+#[cfg(feature = "diagnostics")]
+mod ui_dump;
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -3996,6 +3999,8 @@ impl State {
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
+                    self.ui_dump(ui_dump::Geometry::Mesh(x));
+                    #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
                     self.mesh_scissor(list, true);
                     #[cfg(feature = "diagnostics")]
@@ -4561,6 +4566,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.keep_frame_before_ui(list);
             if self.composite_ui(list, first == 0 && first_instance == 0) {
+                #[cfg(feature = "diagnostics")]
+                self.ui_dump(ui_dump::Geometry::Direct { count: vertices, instances, first, first_instance });
                 return;
             }
         }
@@ -4570,6 +4577,8 @@ impl State {
         let rects = self.topology == RECTANGLES && !self.completes_rects();
         let ran = ready && (!rects || self.rectangles(list, vertices, first));
         if ran {
+            #[cfg(feature = "diagnostics")]
+            self.ui_dump(ui_dump::Geometry::Direct { count: vertices, instances, first, first_instance });
             // Rectangles were expanded into their own vertex buffers.
             let (count, from) = if rects {
                 (vertices / 3 * 6, 0)
@@ -4685,6 +4694,8 @@ impl State {
         }
         let ran = !lost && self.prepare(list, true);
         if ran {
+            #[cfg(feature = "diagnostics")]
+            self.ui_dump(ui_dump::Geometry::Indexed { count: indices, instances, first, base, first_instance });
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             // SAFETY: an open list with everything set.
@@ -5010,6 +5021,10 @@ impl State {
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
         });
+        #[cfg(feature = "diagnostics")]
+        if kind != DISPATCH {
+            self.ui_dump(ui_dump::Geometry::Indirect { kind, max, arguments });
+        }
         #[cfg(feature = "diagnostics")]
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
         if kind == MESH {

@@ -2637,6 +2637,8 @@ fn unguarded(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    crate::ui_diag::watch::mapped(at, len);
     if len == 0 || !known_holes() {
         return;
     }
@@ -4209,6 +4211,8 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
     open(&title_memory_changed(at, len), at, at.saturating_add(len));
+    #[cfg(feature = "diagnostics")]
+    crate::ui_diag::watch::mapped(at, len);
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -4411,6 +4415,18 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     g
 }
 
+/// Use the regular read-only view guard for the diagnostic. Do not mark
+/// the block clean: no renderer copy was taken at this point.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn ui_watch_view(at: usize) -> bool {
+    let g = guards();
+    let block = at / BLOCK;
+    if g.protected.contains(block) {
+        return true;
+    }
+    readable_view(at) && protect_alias(&g, block, None)
+}
+
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
 pub(crate) fn install() {
@@ -4432,6 +4448,15 @@ pub(crate) fn install() {
         let ours = crate::safecopy::failing_exit(r.ExceptionAddress as usize);
         // SAFETY: as above.
         let context = unsafe { (*info).ContextRecord };
+        #[cfg(feature = "diagnostics")]
+        if r.ExceptionCode == STATUS_GUARD_PAGE_VIOLATION
+            || r.ExceptionCode == windows_sys::Win32::Foundation::EXCEPTION_SINGLE_STEP
+        {
+            // SAFETY: the context belongs to the exception being dispatched.
+            if crate::ui_diag::watch::exception(r, unsafe { &mut *context }) {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
         let fail = move |exit: usize| {
             // SAFETY: the context the system passes, to go on from.
             unsafe { (*context).Rip = exit as u64 };
@@ -4465,12 +4490,14 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
-        if ours.is_none()
-            && PROTECTED.any(block, block + 1)
+        if ours.is_none() && PROTECTED.any(block, block + 1) {
+            #[cfg(feature = "diagnostics")]
+            // SAFETY: the context belongs to the exception being dispatched.
+            crate::ui_diag::watch::read_only_fault(unsafe { &*context }, at);
             // SAFETY: the context the system passes, to go on from.
-            && crate::titlewrite::store(unsafe { &mut *context }, at)
-        {
-            return EXCEPTION_CONTINUE_EXECUTION;
+            if crate::titlewrite::store(unsafe { &mut *context }, at) {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
         }
         // Another thread may have opened the block since this one faulted
         // (then nothing waits for the lock), and a copy may have guarded it
@@ -4480,6 +4507,11 @@ pub(crate) fn install() {
             if !PROTECTED.any(block, block + 1) && writable(at) {
                 #[cfg(feature = "diagnostics")]
                 crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
+                #[cfg(feature = "diagnostics")]
+                if ours.is_none() {
+                    // SAFETY: the context belongs to the exception being dispatched.
+                    crate::ui_diag::watch::retry_view(unsafe { &mut *context }, at);
+                }
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             #[cfg(feature = "diagnostics")]
@@ -4493,6 +4525,9 @@ pub(crate) fn install() {
                 // Renderer port #2's fallback says who wrote a block of the heap.
                 crate::port_descriptors::faulted(at, r.ExceptionAddress as usize);
                 if ours.is_none() {
+                    #[cfg(feature = "diagnostics")]
+                    // SAFETY: the context belongs to the exception being dispatched.
+                    crate::ui_diag::watch::retry_view(unsafe { &mut *context }, at);
                     crate::host::fill_trace::stage_write_fault(at);
                     if crate::host::fill_trace::on() {
                         crate::host::fill_trace::access("cpu-write-fault", at, 1, r.ExceptionAddress as usize);

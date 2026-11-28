@@ -43,6 +43,10 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod ui_diag;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use ui_diag::start as start_ui_diagnostics;
 pub mod dxgi;
 #[cfg(windows)]
 pub mod external;

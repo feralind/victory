@@ -949,6 +949,8 @@ extern "system" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::ui_diag::presented(frame);
     #[cfg(windows)]
     if crate::host::fill_trace::on() {
         crate::host::fill_trace::tick();
