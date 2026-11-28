@@ -3195,17 +3195,23 @@ pub(crate) fn window_use() -> [u64; 8] {
     out
 }
 
-/// Optional byte cap for loose title-window copies, in MiB. Unset or `0`
-/// keeps today's sweep. A positive value caps the copies only in the Watch
-/// and High RAM bands; Calm is unchanged.
-fn window_budget() -> Option<u64> {
-    static MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *MB.get_or_init(|| {
-        std::env::var("VICTORY_WINDOW_BUDGET_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|&v| v > 0)
-            .map(|v| v.saturating_mul(1 << 20))
+/// Optional byte cap for loose title-window copies, in MiB. A positive
+/// VICTORY_WINDOW_TOTAL_BUDGET_MB counts all copies in the table. Otherwise
+/// VICTORY_WINDOW_BUDGET_MB counts only idle, unreferenced copies as before.
+/// Both are off by default and apply only in the Watch and High RAM bands.
+fn window_budget() -> Option<(u64, bool)> {
+    static BUDGET: std::sync::OnceLock<Option<(u64, bool)>> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let read = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&v| v > 0)
+                .map(|v| v.saturating_mul(1 << 20))
+        };
+        read("VICTORY_WINDOW_TOTAL_BUDGET_MB")
+            .map(|bytes| (bytes, true))
+            .or_else(|| read("VICTORY_WINDOW_BUDGET_MB").map(|bytes| (bytes, false)))
     })
 }
 
@@ -3257,7 +3263,7 @@ pub(crate) fn let_go_idle() {
     let budget = window_budget();
     let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
     let mut keep = u64::MAX;
-    if let Some(bytes) = budget
+    if let Some((bytes, _)) = budget
         && let Some((working, private, free, commit, total, limit)) = crate::host::ram_sample()
     {
         let mut band = WINDOW_BAND.lock().unwrap_or_else(|e| e.into_inner());
@@ -3274,6 +3280,9 @@ pub(crate) fn let_go_idle() {
             }
         }
     }
+    let total_budget = keep != u64::MAX && budget.is_some_and(|(_, total)| total);
+    #[cfg(feature = "diagnostics")]
+    let mut budget_sample = None;
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -3284,7 +3293,8 @@ pub(crate) fn let_go_idle() {
         let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
             .iter()
             .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
+                (!total_budget || !s.in_place())
+                    && Arc::strong_count(s) == 1
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
             })
@@ -3300,12 +3310,36 @@ pub(crate) fn let_go_idle() {
                 .iter()
                 .map(|&(used, _, id, len)| (used, len, id))
                 .collect();
-            window_victims(&entries, keep)
+            if total_budget {
+                // Each LOOSE key owns a distinct Shadow. In-place aliases
+                // use title backing and do not count as copies.
+                let total: u64 = map.values().filter(|s| !s.in_place()).map(|s| s.len).sum();
+                let idle: u64 = eligible.iter().map(|&(_, _, _, len)| len).sum();
+                let protected = total.saturating_sub(idle);
+                #[cfg(feature = "diagnostics")]
+                {
+                    budget_sample = Some((total, protected, idle));
+                }
+                window_victims(&entries, keep.saturating_sub(protected))
+            } else {
+                window_victims(&entries, keep)
+            }
         };
         victims.into_iter().filter_map(|i| map.remove(&eligible[i].1)).collect()
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
+        #[cfg(feature = "diagnostics")]
+        if let Some((total, protected, idle)) = budget_sample {
+            tracing::info!(
+                total_bytes = total,
+                protected_bytes = protected,
+                idle_bytes = idle,
+                target_bytes = keep,
+                queued_bytes = bytes,
+                "loose window budget queued idle copies for retirement"
+            );
+        }
         crate::host::trail(|| {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
