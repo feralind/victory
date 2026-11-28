@@ -40,6 +40,7 @@ struct Frame {
 pub(crate) struct Draw {
     pub target: usize,
     pub over: bool,
+    pub watch_target: Option<watch::Target>,
     pub text: String,
 }
 
@@ -72,7 +73,8 @@ pub fn start(base: usize, size: usize) {
         start: Instant::now(),
         after: Duration::from_secs(second),
     });
-    if dump {
+    // Automatic watches use the same draw snapshots and timer as UI_DUMP.
+    if dump || matches!(&watch, Some(watch::Request::Auto(_))) {
         DUMP.store(true, Relaxed);
         tracing::info!(
             second,
@@ -82,8 +84,8 @@ pub fn start(base: usize, size: usize) {
             "UI_DUMP_WAIT"
         );
     }
-    if let Some(range) = watch {
-        watch::start(base, size, range, second);
+    if let Some(request) = watch {
+        watch::start(base, size, request, second);
     }
 }
 
@@ -117,7 +119,7 @@ pub(crate) fn layer(frame: u64, layer: Layer) {
 
 /// Called at the title's Present boundary, before any host-generated frames.
 pub(crate) fn presented(frame: u64) {
-    watch::presented();
+    watch::presented(frame);
     if !dump_on() || !due() {
         return;
     }
@@ -137,6 +139,15 @@ pub(crate) fn presented(frame: u64) {
     if previous == 0 {
         tracing::info!(first_present = frame + 1, "UI_DUMP_BEGIN");
         return;
+    }
+    // The selected draw has consumed its constants for this recording interval.
+    // Arm before control returns to the title for the next one.
+    if let Some(auto) = watch::auto() {
+        if let Some(target) = finished.draws.iter().find_map(|draw| draw.watch_target) {
+            watch::select(auto, previous, target);
+        } else if left == 0 {
+            tracing::warn!(present = previous, shader_prefix = %auto.prefix, dword = auto.dword, "UI_WATCH_NO_MATCH");
+        }
     }
     for layer in &finished.layers {
         tracing::info!(

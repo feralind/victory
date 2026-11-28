@@ -1,7 +1,7 @@
 //! Title-side snapshots of the draws that make and composite the UI plane.
 
 use super::{HostPipeline, ResourceType, Root, RootType, State, This, UsedResource, View};
-use crate::ui_diag::{self, BUFFER_BYTES, Draw, Layer};
+use crate::ui_diag::{self, BUFFER_BYTES, Draw, Layer, watch};
 use std::fmt::Write;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RTV_DIMENSION_TEXTURE2D,
@@ -147,13 +147,14 @@ impl State {
                 let _ = write!(text, ")");
             }
         }
-        self.ui_constant_buffers(p, &mut text);
+        let watch_target = self.ui_constant_buffers(p, &mut text);
         self.ui_positions(p, geometry, &mut text);
         ui_diag::draw(
             frame,
             Draw {
                 target: *target,
                 over: p.over,
+                watch_target,
                 text,
             },
         );
@@ -236,9 +237,19 @@ impl State {
         None
     }
 
-    fn ui_constant_buffers(&self, p: &HostPipeline, text: &mut String) {
+    fn ui_constant_buffers(&self, p: &HostPipeline, text: &mut String) -> Option<watch::Target> {
+        let auto = watch::auto();
+        let mut target = None;
         for stage in &p.stages {
             let shader = &stage.shader.hash;
+            let auto = auto
+                .filter(|auto| stage.shader.stage == "vertex" && shader.starts_with(&auto.prefix));
+            let mut sample = |text: &mut String, address, len| {
+                let dword = auto.filter(|_| target.is_none()).map(|auto| auto.dword);
+                if let Some(sample) = write_cbv(text, address, len, dword) {
+                    target = Some(sample);
+                }
+            };
             let translated = stage.translated();
             let mut root_slots: Vec<u8> = stage.root_cbvs.iter().map(|&(slot, _)| slot).collect();
             for entry in translated
@@ -261,7 +272,7 @@ impl State {
                 );
                 match self.ui_table_view(entry).and_then(crate::descriptor::view) {
                     Some(View::Constant(address, len)) => {
-                        write_cbv(text, address, Some(u64::from(len)))
+                        sample(text, address, Some(u64::from(len)))
                     }
                     _ => {
                         let _ = write!(text, " unbound");
@@ -297,7 +308,7 @@ impl State {
                         text,
                         " cbv(shader={shader} slot={slot} selected_table_dword={offset}"
                     );
-                    write_cbv(text, address, Some(u64::from(len)));
+                    sample(text, address, Some(u64::from(len)));
                     let _ = write!(text, ")");
                 }
             }
@@ -307,7 +318,7 @@ impl State {
                     Some(&Root::View(address)) if address != 0 => {
                         let len =
                             crate::shadow::find(address, 1).map(|shadow| shadow.left(address));
-                        write_cbv(text, address, len);
+                        sample(text, address, len);
                     }
                     _ => {
                         let _ = write!(text, " unbound");
@@ -316,6 +327,7 @@ impl State {
                 let _ = write!(text, ")");
             }
         }
+        target
     }
 
     fn ui_positions(&self, p: &HostPipeline, geometry: Geometry, text: &mut String) {
@@ -397,7 +409,12 @@ impl State {
     }
 }
 
-fn write_cbv(text: &mut String, address: u64, len: Option<u64>) {
+fn write_cbv(
+    text: &mut String,
+    address: u64,
+    len: Option<u64>,
+    dword: Option<usize>,
+) -> Option<watch::Target> {
     // VIctory's title GPU virtual addresses are also the title's CPU pointers.
     let _ = write!(text, " gpu={address:#x} cpu={address:#x}");
     let mut bytes = [0; BUFFER_BYTES];
@@ -405,7 +422,7 @@ fn write_cbv(text: &mut String, address: u64, len: Option<u64>) {
     let bytes = &mut bytes[..count];
     if address == 0 || bytes.is_empty() || !crate::host::read_into(address as *const u8, bytes) {
         let _ = write!(text, " unreadable");
-        return;
+        return None;
     }
     let (words, tail) = bytes.as_chunks::<4>();
     let words: Vec<u32> = words.iter().copied().map(u32::from_le_bytes).collect();
@@ -414,6 +431,10 @@ fn write_cbv(text: &mut String, address: u64, len: Option<u64>) {
     if !tail.is_empty() {
         let _ = write!(text, " tail={tail:02x?}");
     }
+    // The observed picker transform fills this entire snapshot.
+    dword
+        .filter(|_| count == BUFFER_BYTES)
+        .and_then(|index| watch::Target::new(address, index, *words.get(index)?))
 }
 
 fn write_words(text: &mut String, words: &[u32]) {

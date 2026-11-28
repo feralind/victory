@@ -1,14 +1,13 @@
-//! A short-lived PAGE_GUARD watch for the CPU address printed by UI_DUMP.
+//! A one-shot CPU write watch for UI constants.
 
 use std::cell::Cell;
+use std::ptr::null_mut;
 use std::sync::OnceLock;
-use std::sync::atomic::{
-    AtomicU8, AtomicUsize,
-    Ordering::Relaxed,
-    Ordering::{Acquire, Release},
-};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use windows_sys::Win32::Foundation::{EXCEPTION_SINGLE_STEP, STATUS_GUARD_PAGE_VIOLATION};
-use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_RECORD};
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    CONTEXT, CONTEXT_FLOATING_POINT_AMD64, EXCEPTION_RECORD, RtlCaptureStackBackTrace,
+};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READWRITE, PAGE_WRITECOPY,
     VirtualProtect, VirtualQuery,
@@ -16,6 +15,9 @@ use windows_sys::Win32::System::Memory::{
 
 const PAGE: usize = 4096;
 const TF: u32 = 0x100;
+const DEFAULT_PREFIX: &str = "d166c341";
+const DEFAULT_DWORD: usize = 40;
+const STACK_FRAMES: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Range {
@@ -51,39 +53,193 @@ impl Range {
     }
 }
 
-pub(super) fn asked() -> Option<Range> {
+pub(super) enum Request {
+    Fixed(Range),
+    Auto(Auto),
+}
+
+pub(crate) struct Auto {
+    pub prefix: String,
+    pub dword: usize,
+}
+
+impl Auto {
+    fn parse(text: &str) -> Option<Self> {
+        let mut fields = text.split(':');
+        if fields.next()? != "auto" {
+            return None;
+        }
+        let prefix = fields.next().unwrap_or(DEFAULT_PREFIX);
+        let dword = fields
+            .next()
+            .map_or(Some(DEFAULT_DWORD), |word| word.parse().ok())?;
+        // The pipeline logs 8 bytes of its hash as 16 hex digits.
+        if fields.next().is_some()
+            || !(1..=16).contains(&prefix.len())
+            || !prefix.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || dword >= super::BUFFER_BYTES / 4
+        {
+            return None;
+        }
+        Some(Self {
+            prefix: prefix.to_ascii_lowercase(),
+            dword,
+        })
+    }
+}
+
+pub(super) fn asked() -> Option<Request> {
     let value = std::env::var_os("VICTORY_UI_WATCH")?;
-    let range = value.to_str().and_then(Range::parse);
-    if range.is_none() {
+    let request = value.to_str().and_then(|text| {
+        let text = text.trim();
+        Auto::parse(text)
+            .map(Request::Auto)
+            .or_else(|| Range::parse(text).map(Request::Fixed))
+    });
+    if request.is_none() {
         tracing::warn!(
-            "VICTORY_UI_WATCH expects hex-CPU-address,length (1–4096 bytes, decimal or 0x hex)"
+            "VICTORY_UI_WATCH expects auto[:vertex-hash-prefix[:dword]] or hex-CPU-address,length"
         );
     }
-    range
+    request
+}
+
+struct Automatic {
+    spec: Auto,
+    base: usize,
+    image_size: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Target {
+    range: Range,
+    cbv: u64,
+    bits: u32,
+}
+
+impl Target {
+    pub(crate) fn new(cbv: u64, dword: usize, bits: u32) -> Option<Self> {
+        let start = usize::try_from(cbv).ok()?.checked_add(dword * 4)?;
+        let end = start.checked_add(4)?;
+        Some(Self {
+            range: Range { start, end },
+            cbv,
+            bits,
+        })
+    }
 }
 
 struct Hit {
     rip: AtomicUsize,
-    address: AtomicUsize,
+    data: OnceLock<HitData>,
+    reported: AtomicBool,
+}
+
+struct HitData {
+    rip: usize,
+    address: usize,
+    title_rvas: [usize; STACK_FRAMES],
+    frames: usize,
+    gpr: [u64; 16],
+    eflags: u32,
+    xmm: Option<[u128; 16]>,
 }
 
 impl Hit {
     const fn new() -> Self {
         Self {
             rip: AtomicUsize::new(0),
-            address: AtomicUsize::new(0),
+            data: OnceLock::new(),
+            reported: AtomicBool::new(false),
         }
     }
 
-    fn record(&self, rip: usize, address: usize) {
-        if self.rip.compare_exchange(0, rip, Relaxed, Relaxed).is_ok() {
-            self.address.store(address, Release);
+    fn record(&self, watch: &Watch, context: &CONTEXT, address: usize) {
+        let rip = context.Rip as usize;
+        if self.rip.compare_exchange(0, rip, Relaxed, Relaxed).is_err() {
+            return;
         }
+        let mut stack = [null_mut(); 32];
+        // SAFETY: the system writes at most the supplied number of entries.
+        let captured = unsafe {
+            RtlCaptureStackBackTrace(0, stack.len() as u32, stack.as_mut_ptr(), null_mut())
+        };
+        let mut title_rvas = [0; STACK_FRAMES];
+        let mut frames = 0;
+        // The fault PC comes from the CONTEXT even if the system walk stops in
+        // the exception dispatcher. Subsequent PCs are best-effort return sites.
+        for rva in std::iter::once(rip)
+            .chain(
+                stack[..usize::from(captured)]
+                    .iter()
+                    .map(|&pc| pc as usize)
+                    .filter(|&pc| pc != rip),
+            )
+            .filter_map(|pc| watch.rva(pc))
+            .take(STACK_FRAMES)
+        {
+            title_rvas[frames] = rva;
+            frames += 1;
+        }
+        let xmm = (context.ContextFlags & CONTEXT_FLOATING_POINT_AMD64
+            == CONTEXT_FLOATING_POINT_AMD64)
+            .then(|| {
+                // SAFETY: the x64 exception context includes its floating-point save area.
+                unsafe { context.Anonymous.FltSave.XmmRegisters }
+                    .map(|x| (u128::from(x.High as u64) << 64) | u128::from(x.Low))
+            });
+        let _ = self.data.set(HitData {
+            rip,
+            address,
+            title_rvas,
+            frames,
+            gpr: [
+                context.Rax,
+                context.Rbx,
+                context.Rcx,
+                context.Rdx,
+                context.Rsi,
+                context.Rdi,
+                context.Rbp,
+                context.Rsp,
+                context.R8,
+                context.R9,
+                context.R10,
+                context.R11,
+                context.R12,
+                context.R13,
+                context.R14,
+                context.R15,
+            ],
+            eflags: context.EFlags,
+            xmm,
+        });
     }
 
-    fn take(&self) -> Option<(usize, usize)> {
-        let address = self.address.swap(0, Acquire);
-        (address != 0).then(|| (self.rip.load(Relaxed), address))
+    fn take(&self) -> Option<&HitData> {
+        let hit = self.data.get()?;
+        (!self.reported.swap(true, Relaxed)).then_some(hit)
+    }
+}
+
+impl HitData {
+    fn log_details(&self, present: u64) {
+        let rip = self.rip;
+        tracing::info!(
+            present,
+            rip = format_args!("{rip:#x}"),
+            title_rvas = format_args!("{:x?}", &self.title_rvas[..self.frames]),
+            "UI_WATCH_STACK"
+        );
+        tracing::info!(
+            present,
+            rip = format_args!("{rip:#x}"),
+            eflags = format_args!("{:#x}", self.eflags),
+            gpr_order = "rax,rbx,rcx,rdx,rsi,rdi,rbp,rsp,r8,r9,r10,r11,r12,r13,r14,r15",
+            gpr = format_args!("{:016x?}", self.gpr),
+            xmm0_15 = format_args!("{:032x?}", self.xmm),
+            "UI_WATCH_REGS"
+        );
     }
 }
 
@@ -100,13 +256,65 @@ struct Watch {
 }
 
 static WATCH: OnceLock<Watch> = OnceLock::new();
+static AUTO: OnceLock<Automatic> = OnceLock::new();
 
 thread_local! {
     // Pages to re-arm after this instruction. An instruction can touch both.
     static STEPPING: Cell<u8> = const { Cell::new(0) };
 }
 
-pub(super) fn start(base: usize, image_size: usize, range: Range, second: u64) {
+pub(super) fn start(base: usize, image_size: usize, request: Request, second: u64) {
+    crate::watch::install();
+    match request {
+        Request::Fixed(range) => {
+            tracing::info!(
+                cpu = format_args!("{:#x}", range.start),
+                len = range.end - range.start,
+                second,
+                image_base = format_args!("{base:#x}"),
+                "UI_WATCH_WAIT"
+            );
+            arm(base, image_size, range);
+        }
+        Request::Auto(spec) => {
+            tracing::info!(
+                mode = "auto",
+                shader_prefix = %spec.prefix,
+                dword = spec.dword,
+                second,
+                image_base = format_args!("{base:#x}"),
+                "UI_WATCH_WAIT"
+            );
+            let _ = AUTO.set(Automatic {
+                spec,
+                base,
+                image_size,
+            });
+        }
+    }
+}
+
+pub(crate) fn auto() -> Option<&'static Auto> {
+    let auto = AUTO.get()?;
+    WATCH.get().is_none().then_some(&auto.spec)
+}
+
+pub(super) fn select(auto: &Auto, present: u64, target: Target) {
+    let Some(config) = AUTO.get() else { return };
+    tracing::info!(
+        present,
+        shader_prefix = %auto.prefix,
+        dword = auto.dword,
+        cbv = format_args!("{:#x}", target.cbv),
+        cpu = format_args!("{:#x}", target.range.start),
+        bits = format_args!("{:#010x}", target.bits),
+        value = f32::from_bits(target.bits),
+        "UI_WATCH_SELECT"
+    );
+    arm(config.base, config.image_size, target.range);
+}
+
+fn arm(base: usize, image_size: usize, range: Range) {
     let watch = WATCH.get_or_init(|| Watch {
         range,
         base,
@@ -118,14 +326,6 @@ pub(super) fn start(base: usize, image_size: usize, range: Range, second: u64) {
         title: Hit::new(),
         outside: Hit::new(),
     });
-    crate::watch::install();
-    tracing::info!(
-        cpu = format_args!("{:#x}", range.start),
-        len = range.end - range.start,
-        second,
-        image_base = format_args!("{base:#x}"),
-        "UI_WATCH_WAIT"
-    );
     watch.arm_range(range.start, range.end);
 }
 
@@ -140,23 +340,26 @@ pub(crate) fn mapped(at: usize, len: usize) {
     }
 }
 
-pub(super) fn presented() {
+pub(super) fn presented(present: u64) {
     let Some(watch) = WATCH.get() else { return };
-    if let Some((rip, at)) = watch.outside.take() {
+    if let Some(hit) = watch.outside.take() {
         tracing::info!(
-            rip = format_args!("{rip:#x}"),
-            at = format_args!("{at:#x}"),
+            present,
+            rip = format_args!("{:#x}", hit.rip),
+            at = format_args!("{:#x}", hit.address),
             "UI_WATCH_OUTSIDE_IMAGE"
         );
+        hit.log_details(present);
     }
-    if let Some((rip, at)) = watch.title.take() {
-        let rva = rip - watch.base;
+    if let Some(hit) = watch.title.take() {
         tracing::info!(
-            rip = format_args!("{rip:#x}"),
-            rva = format_args!("{rva:#x}"),
-            at = format_args!("{at:#x}"),
+            present,
+            rip = format_args!("{:#x}", hit.rip),
+            rva = format_args!("{:#x}", hit.rip - watch.base),
+            at = format_args!("{:#x}", hit.address),
             "UI_WATCH_HIT"
         );
+        hit.log_details(present);
     }
     if watch.title.rip.load(Relaxed) == 0 {
         // A renderer protection change or a kernel copy can remove a guard.
@@ -233,16 +436,17 @@ impl Watch {
         if !overlaps {
             return;
         }
-        let rip = context.Rip as usize;
-        let hit = if rip
-            .checked_sub(self.base)
-            .is_some_and(|rva| rva < self.image_size)
-        {
+        let hit = if self.rva(context.Rip as usize).is_some() {
             &self.title
         } else {
             &self.outside
         };
-        hit.record(rip, address);
+        hit.record(self, context, address);
+    }
+
+    fn rva(&self, pc: usize) -> Option<usize> {
+        pc.checked_sub(self.base)
+            .filter(|&rva| rva < self.image_size)
     }
 }
 
@@ -343,7 +547,30 @@ fn set_protection(page: usize, protect: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::Range;
+    use super::{Auto, Range, Target};
+
+    #[test]
+    fn parses_auto_target() {
+        let default = Auto::parse("auto").unwrap();
+        assert_eq!((default.prefix.as_str(), default.dword), ("d166c341", 40));
+        let other = Auto::parse("auto:571FE570:45").unwrap();
+        assert_eq!((other.prefix.as_str(), other.dword), ("571fe570", 45));
+        assert_eq!(Auto::parse("auto:571fe570").unwrap().dword, 40);
+        for bad in [
+            "auto:",
+            "auto::40",
+            "auto:zzz",
+            "auto:abc:64",
+            "auto:abc:-1",
+            "auto:a:40:1",
+        ] {
+            assert!(Auto::parse(bad).is_none(), "{bad}");
+        }
+        let target = Target::new(0x2836dc00, default.dword, 0x34f83250).unwrap();
+        assert_eq!(target.range.start, 0x2836dca0);
+        assert_eq!(target.range.end, 0x2836dca4);
+        assert!(Target::new(u64::MAX, default.dword, 0).is_none());
+    }
 
     #[test]
     fn parses_absolute_cpu_address_and_length() {
