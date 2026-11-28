@@ -1,7 +1,6 @@
 //! The title's output size and render scale (`VICTORY_OUTPUT`,
 //! `VICTORY_RENDER_SCALE`, `VICTORY_FFX_SCALE`, `VICTORY_UPSCALER`,
-//! `VICTORY_UI_FIT`; each off
-//! without it): places
+//! `VICTORY_UI_FIT`, `VICTORY_UI_BISECT`; each off without it): places
 //! in the title's code changed at load, each compared byte for byte first
 //! and left alone, said so, if it differs (another build of the title).
 //!
@@ -40,6 +39,9 @@
 //!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX.
 
 use crate::frame_rate::Patched;
+
+#[cfg(any(windows, test))]
+mod ui_bisect;
 
 /// Sizes the title has a display mode for (its own list, +0x615c0c0).
 pub const MODES: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
@@ -507,6 +509,9 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         }
         println!("resolution: {} ({value}) at title+{offset}: {done:?}", site.what);
     }
+
+    // SAFETY: the caller's promise. Earlier patches take precedence on overlap.
+    unsafe { ui_bisect::apply_asked(base, size) };
 }
 
 #[cfg(test)]
