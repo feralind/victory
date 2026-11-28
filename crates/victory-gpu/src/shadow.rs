@@ -313,6 +313,32 @@ pub(crate) fn card_room_kept() -> u64 {
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 
+/// Whether [`card_dirty`] looks only at the copies whose CPU side changed
+/// since it last took them (`VICTORY_CARD_TOUCHED=1`; off by default), not
+/// at every copy in the card's memory: some 3,700 in the diner, each
+/// upgraded and asked at each of a frame's ~15 host submissions, 30 of the
+/// submitting thread's 539 samples (run prof-lane-base). What is taken is
+/// the same: the copies whose `touched` is set.
+fn touched_only() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TOUCHED_IN_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_TOUCHED").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TOUCHED_IN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// With [`touched_only`]: the copies (their addresses) whose `touched` went
+/// from unset to set since [`card_dirty`] last took this. Put in under the
+/// copy's `dirty` lock, with the setting, so a copy whose `touched` is set
+/// is here or in the taking that will unset it.
+static TOUCHED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were; pieces compared on the card, pieces fetched and their
 /// bytes; the waits for the card the fetches added and their microseconds.
@@ -625,7 +651,30 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
     let mut out = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
+    // With [`touched_only`]: the copies told touched since the last taking,
+    // by address (taken before any is looked at: a copy touched after this
+    // is in the next taking); the others are passed by without a look at
+    // them, and the dead are let go every 64 takings.
+    let touched = touched_only().then(|| {
+        static TAKINGS: AtomicU64 = AtomicU64::new(0);
+        if TAKINGS.fetch_add(1, Ordering::Relaxed).is_multiple_of(64) {
+            carded.retain(|weak| weak.strong_count() > 0);
+        }
+        let mut touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
+        touched.sort_unstable();
+        touched.dedup();
+        touched
+    });
+    if touched.as_ref().is_some_and(Vec::is_empty) {
+        return out;
+    }
     carded.retain(|weak| {
+        // (The address alone: a weak's pointer is not followed here.)
+        if let Some(touched) = &touched
+            && touched.binary_search(&(weak.as_ptr() as usize)).is_err()
+        {
+            return true;
+        }
         let Some(shadow) = weak.upgrade() else {
             return false;
         };
@@ -1043,6 +1092,34 @@ fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize,
         out.push((at, to));
     }
     out
+}
+
+#[cfg(test)]
+mod touched_tests {
+    use super::{Arc, CARDED, Shadow, TOUCHED_IN_TEST, card_dirty};
+
+    /// With `VICTORY_CARD_TOUCHED=1` a taking holds exactly the copies told
+    /// touched since the last one, each once, with all their ranges.
+    #[test]
+    fn a_taking_holds_the_touched_copies_alone() {
+        TOUCHED_IN_TEST.set(Some(true));
+        let len = 1usize << 16;
+        let (mut a_side, mut b_side) = (vec![0u8; len], vec![0u8; len]);
+        let a = Shadow::unbacked(0x7_1000_0000, a_side.as_mut_ptr(), len as u64, true);
+        let b = Shadow::unbacked(0x7_2000_0000, b_side.as_mut_ptr(), len as u64, true);
+        CARDED.lock().unwrap().extend([Arc::downgrade(&a), Arc::downgrade(&b)]);
+        let is = |taken: &[(Arc<Shadow>, Vec<(usize, usize)>)], s: &Arc<Shadow>| taken.iter().any(|t| Arc::ptr_eq(&t.0, s));
+        a.card_changed(0, 16);
+        a.card_changed(32, 48);
+        let taken = card_dirty(1);
+        assert!(is(&taken, &a) && !is(&taken, &b));
+        assert_eq!(taken.iter().find(|t| Arc::ptr_eq(&t.0, &a)).unwrap().1, [(0, 16), (32, 48)]);
+        assert!(!is(&card_dirty(2), &a), "taken once");
+        b.card_changed(8, 9);
+        let taken = card_dirty(3);
+        assert!(is(&taken, &b) && !is(&taken, &a));
+        CARDED.lock().unwrap().retain(|w| !std::ptr::eq(w.as_ptr(), Arc::as_ptr(&a)) && !std::ptr::eq(w.as_ptr(), Arc::as_ptr(&b)));
+    }
 }
 
 #[cfg(test)]
@@ -4445,7 +4522,11 @@ impl Shadow {
             }
         }
         // (Under the lock: what takes the list sees it or finds it set.)
-        card.touched.store(true, Ordering::Release);
+        if !touched_only() {
+            card.touched.store(true, Ordering::Release);
+        } else if !card.touched.swap(true, Ordering::AcqRel) {
+            TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(std::ptr::from_ref(self) as usize);
+        }
     }
 
     /// Whether shaders were ever declared to write it.
