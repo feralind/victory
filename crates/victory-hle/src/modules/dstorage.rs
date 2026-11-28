@@ -518,7 +518,9 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
         // SAFETY: as above.
         let written = &unsafe { &*this }.state.written;
         if let Some(at) = written.get(index as usize).map(|w| w.swap(0, Ordering::Relaxed)).filter(|&at| at != 0) {
-            stream_log::line(format_args!("P\t{:x}\t{at}\t{}", this as usize, stream_log::now()));
+            let seen = stream_log::now();
+            stream_log::line(format_args!("P\t{:x}\t{at}\t{seen}", this as usize));
+            stream_log::scheduler_thread("poll", this as u64, at, seen);
         }
     }
     done
@@ -768,6 +770,58 @@ pub(crate) mod stream_log {
         if let Some(log) = log() {
             let _ = writeln!(log.lock().unwrap_or_else(|e| e.into_inner()), "{text}");
         }
+    }
+
+    pub(super) fn scheduler_trace_on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        on() && *ON.get_or_init(|| std::env::var_os("VICTORY_STARVE_TRACE").is_some_and(|v| v == "1"))
+    }
+
+    /// Identify producers without adding one trace record per read request.
+    pub(super) fn trace_enqueuer(queue: u64) {
+        if !scheduler_trace_on() {
+            return;
+        }
+        thread_local! {
+            static SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        if !SEEN.replace(true) {
+            scheduler_thread("enqueue", queue, 0, now());
+        }
+    }
+
+    /// For matching title callers with WPR. For poll, the key and argument are
+    /// the status array and its S timestamp. For enqueue and submit they are
+    /// the lane ID and zero. The sampled CPU may change before the next call.
+    pub(super) fn scheduler_thread(role: &str, key: u64, arg: u64, at: u64) {
+        if !scheduler_trace_on() {
+            return;
+        }
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+        use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcessorNumber, GetCurrentThread, GetCurrentThreadId, GetThreadGroupAffinity,
+            GetThreadPriority,
+        };
+        let mut affinity = GROUP_AFFINITY::default();
+        // SAFETY: the current thread and a writable Windows output structure.
+        let (last_error, tid, cpu, priority, affinity_ok) = unsafe {
+            let last_error = GetLastError();
+            let thread = GetCurrentThread();
+            (
+                last_error,
+                GetCurrentThreadId(),
+                GetCurrentProcessorNumber(),
+                GetThreadPriority(thread),
+                GetThreadGroupAffinity(thread, &mut affinity) != 0,
+            )
+        };
+        let GROUP_AFFINITY { Group: group, Mask: mask, .. } = affinity;
+        line(format_args!(
+            "T\t{role}\t{key:x}\t{arg}\t{at}\t{tid}\t{cpu}\t{priority}\t{affinity_ok}\t{group}\t{mask:x}"
+        ));
+        // SAFETY: preserve the caller's last error across the diagnostic.
+        unsafe { SetLastError(last_error) };
     }
 
     pub(super) fn request(job: &Job, started: std::time::Instant, result: &Result<(), HRESULT>) {
@@ -1334,6 +1388,7 @@ fn half_submits() -> bool {
 fn queue(this: QueueRef, command: Command) {
     // SAFETY: a queue we created and the title still holds.
     let id = unsafe { &*this }.state.id;
+    stream_log::trace_enqueuer(id);
     let Some(scheduler) = scheduler() else {
         return;
     };
@@ -1379,6 +1434,9 @@ extern "system" fn submit(this: QueueRef) {
     let _called = victory_gpu::timeline::span("the title's DirectStorage Submit");
     // SAFETY: as above.
     let id = unsafe { &*this }.state.id;
+    if stream_log::scheduler_trace_on() {
+        stream_log::scheduler_thread("submit", id, 0, stream_log::now());
+    }
     let Some(scheduler) = scheduler() else {
         return;
     };
