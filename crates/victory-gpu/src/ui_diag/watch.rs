@@ -27,17 +27,18 @@ pub(crate) struct Range {
 
 impl Range {
     fn parse(text: &str) -> Option<Self> {
-        fn hex(text: &str) -> Option<&str> {
-            text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))
-        }
         let (address, length) = text.split_once(',')?;
-        let address = address.trim();
-        let start = usize::from_str_radix(hex(address).unwrap_or(address), 16).ok()?;
         let length = length.trim();
-        let length = match hex(length) {
+        let length = match strip_hex_prefix(length) {
             Some(value) => usize::from_str_radix(value, 16).ok()?,
             None => length.parse::<usize>().ok()?,
         };
+        Self::at(address, length)
+    }
+
+    fn at(address: &str, length: usize) -> Option<Self> {
+        let address = address.trim();
+        let start = usize::from_str_radix(strip_hex_prefix(address).unwrap_or(address), 16).ok()?;
         if start < 0x10000 || !(1..=PAGE).contains(&length) {
             return None;
         }
@@ -53,8 +54,13 @@ impl Range {
     }
 }
 
+fn strip_hex_prefix(text: &str) -> Option<&str> {
+    text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))
+}
+
 pub(super) enum Request {
     Fixed(Range),
+    Address(Range),
     Auto(Auto),
 }
 
@@ -88,17 +94,28 @@ impl Auto {
     }
 }
 
+impl Request {
+    fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if let Some(address) = text.strip_prefix("addr:") {
+            let hex = address.trim();
+            if !strip_hex_prefix(hex).unwrap_or(hex).bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            return Range::at(hex, 8).map(Self::Address);
+        }
+        Auto::parse(text)
+            .map(Self::Auto)
+            .or_else(|| Range::parse(text).map(Self::Fixed))
+    }
+}
+
 pub(super) fn asked() -> Option<Request> {
     let value = std::env::var_os("VICTORY_UI_WATCH")?;
-    let request = value.to_str().and_then(|text| {
-        let text = text.trim();
-        Auto::parse(text)
-            .map(Request::Auto)
-            .or_else(|| Range::parse(text).map(Request::Fixed))
-    });
+    let request = value.to_str().and_then(Request::parse);
     if request.is_none() {
         tracing::warn!(
-            "VICTORY_UI_WATCH expects auto[:vertex-hash-prefix[:dword]] or hex-CPU-address,length"
+            "VICTORY_UI_WATCH expects addr:hex-CPU-address, auto[:vertex-hash-prefix[:dword]] or hex-CPU-address,length"
         );
     }
     request
@@ -247,6 +264,7 @@ struct Watch {
     range: Range,
     base: usize,
     image_size: usize,
+    immediate: bool,
     armed: AtomicU8,
     views: AtomicU8,
     pending: AtomicU8,
@@ -266,15 +284,18 @@ thread_local! {
 pub(super) fn start(base: usize, image_size: usize, request: Request, second: u64) {
     crate::watch::install();
     match request {
-        Request::Fixed(range) => {
+        Request::Fixed(range) | Request::Address(range) => {
+            let immediate = matches!(request, Request::Address(_));
+            let mode = if immediate { "addr" } else { "fixed" };
             tracing::info!(
+                mode,
                 cpu = format_args!("{:#x}", range.start),
                 len = range.end - range.start,
-                second,
+                second = if immediate { 0 } else { second },
                 image_base = format_args!("{base:#x}"),
                 "UI_WATCH_WAIT"
             );
-            arm(base, image_size, range);
+            arm(base, image_size, range, immediate);
         }
         Request::Auto(spec) => {
             tracing::info!(
@@ -311,14 +332,15 @@ pub(super) fn select(auto: &Auto, present: u64, target: Target) {
         value = f32::from_bits(target.bits),
         "UI_WATCH_SELECT"
     );
-    arm(config.base, config.image_size, target.range);
+    arm(config.base, config.image_size, target.range, false);
 }
 
-fn arm(base: usize, image_size: usize, range: Range) {
+fn arm(base: usize, image_size: usize, range: Range, immediate: bool) {
     let watch = WATCH.get_or_init(|| Watch {
         range,
         base,
         image_size,
+        immediate,
         armed: AtomicU8::new(0),
         views: AtomicU8::new(0),
         pending: AtomicU8::new(0),
@@ -330,7 +352,7 @@ fn arm(base: usize, image_size: usize, range: Range) {
 }
 
 /// Some GPU memory only becomes committed after the title starts.
-pub(crate) fn mapped(at: usize, len: usize) {
+pub fn mapped(at: usize, len: usize) {
     if len != 0
         && let Some(watch) = WATCH.get()
         && at < watch.range.end
@@ -380,7 +402,7 @@ pub(super) fn presented(present: u64) {
 
 impl Watch {
     fn arm_range(&self, start: usize, end: usize) {
-        if !super::due() || self.title.rip.load(Relaxed) != 0 {
+        if (!self.immediate && !super::due()) || self.title.rip.load(Relaxed) != 0 {
             return;
         }
         for (page, bit) in self.range.pages() {
@@ -547,7 +569,24 @@ fn set_protection(page: usize, protect: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Auto, Range, Target};
+    use super::{Auto, Range, Request, Target};
+
+    #[test]
+    fn parses_immediate_eight_byte_address_watch() {
+        assert!(matches!(
+            Request::parse(" addr:0X2575dffc "),
+            Some(Request::Address(Range { start: 0x2575dffc, end: 0x2575e004 }))
+        ));
+        for bad in [
+            "addr:",
+            "addr:123",
+            "addr:+2575dca0",
+            "addr:0x2575dca0,8",
+            "addr:ffffffffffffffff",
+        ] {
+            assert!(Request::parse(bad).is_none(), "{bad}");
+        }
+    }
 
     #[test]
     fn parses_auto_target() {

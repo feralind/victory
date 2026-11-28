@@ -4211,8 +4211,6 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
     open(&title_memory_changed(at, len), at, at.saturating_add(len));
-    #[cfg(feature = "diagnostics")]
-    crate::ui_diag::watch::mapped(at, len);
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is

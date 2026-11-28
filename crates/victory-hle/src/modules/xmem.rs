@@ -32,6 +32,9 @@ use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
 
+#[cfg(feature = "diagnostics")]
+pub(crate) mod ui_scan;
+
 const MIB: usize = 1 << 20;
 
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
@@ -201,6 +204,10 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() {
         victory_gpu::fill_trace_xmem_allocated(at as usize, size, asked, kind, flags);
     }
+    #[cfg(feature = "diagnostics")]
+    if !at.is_null() && kind & MEM_RESERVE != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 {
+        ui_scan::allocated(at as usize, size);
+    }
     note_protection(asked, kind, flags, at as usize, size);
     at
 }
@@ -368,6 +375,11 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         user.sub(HEADER)
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
+        #[cfg(feature = "diagnostics")]
+        {
+            ui_scan::allocated(user as usize, size);
+            victory_gpu::ui_diagnostics_memory_available(user as usize, size);
+        }
         user.cast()
     }
 }
@@ -381,15 +393,22 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            #[cfg(feature = "diagnostics")]
+            ui_scan::release(address as usize, || VirtualFree(address, 0, MEM_RELEASE));
+            #[cfg(not(feature = "diagnostics"))]
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
-        dealloc(
-            user.sub(align),
-            Layout::from_size_align_unchecked(size, align),
-        );
+        let free = || dealloc(user.sub(align), Layout::from_size_align_unchecked(size, align));
+        #[cfg(feature = "diagnostics")]
+        ui_scan::release(address as usize, || {
+            free();
+            1
+        });
+        #[cfg(not(feature = "diagnostics"))]
+        free();
     }
 }
 
@@ -2199,6 +2218,8 @@ fn map_into(physical: &mut Physical, base: usize, len: usize, slice: &Slice) {
     physical.private.insert(base);
     physical.mapped_at.insert(base, JOIN_TICK.load(Ordering::Relaxed));
     PRIVATE_STATS[0].fetch_add(1, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    victory_gpu::ui_diagnostics_memory_available(base, len);
 }
 
 /// A mapping in an active private region is taken away: what the card holds
@@ -2790,7 +2811,12 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         }
     }
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    let free = || unsafe { VirtualFree(address, size, kind) };
+    #[cfg(feature = "diagnostics")]
+    if kind == MEM_RELEASE {
+        return ui_scan::release(address as usize, free);
+    }
+    free()
 }
 
 pub(crate) fn module() -> HleModule {

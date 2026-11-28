@@ -47,6 +47,8 @@ mod draw;
 mod ui_diag;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use ui_diag::start as start_ui_diagnostics;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use ui_diag::watch::mapped as ui_diagnostics_memory_available;
 pub mod dxgi;
 #[cfg(windows)]
 pub mod external;
