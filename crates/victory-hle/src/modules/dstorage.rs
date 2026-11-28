@@ -1673,8 +1673,8 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
 /// many it produced. GPU-visible destinations are host memory like the
 /// rest (GPU address = CPU address), so an address is written in place;
-/// physical pages are too when they are consecutive pages of one
-/// allocation, and otherwise go through a buffer.
+/// consecutive pages of one section are written in place too. A request
+/// that crosses a section boundary goes through a buffer.
 fn into_destination(
     request: &Request,
     len: usize,
@@ -1735,8 +1735,9 @@ fn into_pages(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
-    // Consecutive pages of one allocation (the usual case): written in
-    // place through one view.
+    // Decode directly only if the destination fits in one section's view.
+    // The fallback copies the produced bytes run by run, including across
+    // chunks of the same physical allocation.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
         let filled = fill(window.bytes()).map(drop);
         super::xmem::pages_written(pages, offset, len);
@@ -2487,6 +2488,30 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(result(array, 0), E_PENDING);
         assert_eq!(out, [0; 16]);
+    }
+
+    #[test]
+    fn physical_page_destination_crosses_a_section_boundary() {
+        use super::super::xmem;
+
+        let mut n = (512 << 20) / PAGE + 1;
+        let mut pages = vec![0usize; n];
+        xmem::with_test_section_page_cap(32, || {
+            assert_eq!(xmem::XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        });
+        let seam = &pages[31..33];
+        let offset = PAGE - 2;
+        assert!(xmem::page_window(seam, offset, 5).is_none());
+        into_pages(seam, offset, 5, |out| {
+            out[..4].copy_from_slice(&[11, 22, 33, 44]);
+            Ok(4)
+        }).unwrap();
+        let mut left = xmem::page_window(&seam[..1], offset - 1, 3).unwrap();
+        let mut right = xmem::page_window(&seam[1..], 0, 3).unwrap();
+        assert_eq!(&*left.bytes(), &[0, 11, 22]);
+        assert_eq!(&*right.bytes(), &[33, 44, 0]);
+        drop((left, right));
+        assert_eq!(xmem::XMemFreePhysicalPages(n, pages.as_ptr()), 1);
     }
 
     #[test]
