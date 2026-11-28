@@ -203,16 +203,27 @@ impl PacingTuning {
     /// title's frames to finish on the card wait on the fence's event
     /// instead of spinning (under Wine each turn of that spin is a system
     /// call: about one core of the CPU went to it, run perf-s70). The
-    /// pacing itself still spins: the shown frames keep their timing.
+    /// pacing itself still spins: the shown frames keep their timing, unless
+    /// [`hybrid_spin`].
     fn with_fence_waits(on: bool) -> Self {
         Self {
             safety_margin_ms: 0.1,
             variance_factor: 0.1,
-            allow_hybrid_spin: false,
+            allow_hybrid_spin: hybrid_spin(),
             hybrid_spin_time: 2,
             allow_wait_for_single_object_on_fence: on,
         }
     }
+}
+
+/// Whether the proxy's presenter sleeps until `hybrid_spin_time` timer
+/// periods before each paced flip and spins only that last part
+/// (`VICTORY_FG_HYBRID_SPIN=1`; off by default until measured). Off, its
+/// wait is a bare QueryPerformanceCounter loop: 11.9 s of the presenter's
+/// CPU in 30 s of the diner (prof-lane-base), the fence waits already slept.
+fn hybrid_spin() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FG_HYBRID_SPIN").is_some_and(|v| v == "1"))
 }
 
 /// Whether the proxy's threads wait on fence events instead of spinning
@@ -869,7 +880,7 @@ impl Presentation {
         tracing::info!(provider = proxy_provider, "FidelityFX frame generation: proxy swap chain");
         let waits = fence_waits();
         let code = proxy.pace(waits);
-        tracing::info!(code, fence_waits = waits, "FidelityFX frame generation: frame pacing (VICTORY_FG_FENCE_WAIT)");
+        tracing::info!(code, fence_waits = waits, hybrid_spin = hybrid_spin(), "FidelityFX frame generation: frame pacing (VICTORY_FG_FENCE_WAIT, VICTORY_FG_HYBRID_SPIN)");
         PACED.store(waits, Ordering::Relaxed);
         Some((
             swap_chain,
