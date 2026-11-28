@@ -667,7 +667,7 @@ impl Work for Job {
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || format!("RUN submission of {} lists (its thread's)", order.len()));
                 match crate::host::host() {
-                    Some(host) => host.execute_late(lists, order),
+                    Some(host) => host.execute_parts(lists, order, &[], true),
                     None => drop(lists),
                 }
                 QUEUED.fetch_sub(1, Relaxed);
@@ -679,7 +679,7 @@ impl Work for Job {
                     format!("RUN {} parts of submissions in one, {} lists (its thread's)", 1 + parts.len(), order.len())
                 });
                 match crate::host::host() {
-                    Some(host) => host.execute_parts(lists, order, &parts),
+                    Some(host) => host.execute_parts(lists, order, &parts, true),
                     None => drop(lists),
                 }
                 // (A part that had no list is one all the same.)
@@ -793,6 +793,7 @@ pub(super) fn on() -> bool {
 pub(super) fn leave() {
     LANE.wait_presents(0);
     LANE.drain();
+    crate::host::wait_sent();
 }
 
 /// Starts the thread, once: whether there is one.
@@ -858,6 +859,7 @@ pub(super) fn drain() {
     }
     let began = Instant::now();
     LANE.drain();
+    crate::host::wait_sent();
     STATS[DRAINING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     STATS[DRAINS].fetch_add(1, Relaxed);
 }

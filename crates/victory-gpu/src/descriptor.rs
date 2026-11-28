@@ -209,6 +209,16 @@ static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) = (std::s
 pub(crate) struct SyncedHeaps(Option<u64>);
 
 #[cfg(windows)]
+impl SyncedHeaps {
+    /// Requires a round begun after the lane's own writes. The new round
+    /// subsumes the old one, so replacing it does not join on the lane.
+    pub(crate) fn require_new_round(&mut self) {
+        let mut newer = begin_sync_heaps();
+        self.0 = newer.0.take();
+    }
+}
+
+#[cfg(windows)]
 pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
     if !sync_aside() {
         sync_heaps();
@@ -902,6 +912,38 @@ pub(crate) fn constant_slot(
     size: u32,
 ) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    constant_slot_held(&heaps, heap, index, buffer, gpu, size);
+}
+
+/// Writes a submission's dynamic slots while the heaps they name are live.
+#[cfg(windows)]
+pub(crate) fn constant_slots(
+    entries: &[(usize, u32, u64, u32)],
+    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    parts: usize,
+) {
+    // Heap sync holds this read lock before taking the records pool. Use
+    // the same order, and let the jobs borrow the heaps without relocking.
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let heaps = heaps.as_slice();
+    crate::land::each_view(true, parts, &|part| {
+        for &(heap, index, gpu, bytes) in entries {
+            if index as usize / 4 % parts == part {
+                constant_slot_held(heaps, heap, index, buffer, gpu, bytes);
+            }
+        }
+    });
+}
+
+#[cfg(windows)]
+fn constant_slot_held(
+    heaps: &[(u64, u64, usize)],
+    heap: usize,
+    index: u32,
+    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    gpu: u64,
+    size: u32,
+) {
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()

@@ -731,6 +731,23 @@ pub(super) struct Taken {
     cpu: Vec<(usize, usize, usize)>,
     fill_stage_verify: Option<fill_stage::Comparison>,
     fill_stage: Option<fill_stage::Candidate>,
+    pub(super) slots: Option<Slots>,
+}
+
+/// Host descriptor slots supplied by ordinary GPU steps, written once
+/// after the required heap round and before the submission goes to D3D12.
+pub(super) struct Slots {
+    entries: Vec<(usize, u32, u64, u32)>,
+    between: ID3D12Resource,
+    parts: usize,
+}
+
+impl Slots {
+    pub(super) fn write(self) {
+        if !self.entries.is_empty() {
+            crate::descriptor::constant_slots(&self.entries, &self.between, self.parts);
+        }
+    }
 }
 
 /// Places the title writes after the submission that reads them was sent.
@@ -1303,6 +1320,7 @@ impl Host {
             cpu: Vec::new(),
             fill_stage_verify: verify.then(|| fill_stage::Comparison::new(&candidate, end)),
             fill_stage: Some(candidate),
+            slots: None,
         }))
     }
 
@@ -1310,7 +1328,7 @@ impl Host {
     /// now is reads of title memory that can all be done on the card
     /// ([`stage`]), the list that does them. `None` if nothing is in the
     /// way or the old wait is due. Under the submission lock.
-    pub(super) fn card_steps(&self, runs: &[&HostList]) -> (Option<Taken>, Vec<gate::Fill>, bool) {
+    pub(super) fn card_steps(&self, runs: &[&HostList], defer_slots: bool) -> (Option<Taken>, Vec<gate::Fill>, bool) {
         if stage() == 0 || !relay_exact() {
             return (None, Vec::new(), false);
         }
@@ -1331,7 +1349,7 @@ impl Host {
         let taken = if read {
             Err("a copy done on the card is read through another host copy")
         } else {
-            self.take_steps(&written, runs)
+            self.take_steps(&written, runs, defer_slots)
         };
         match taken {
             Ok((taken, gated)) => (taken, gated, false),
@@ -1345,7 +1363,7 @@ impl Host {
         }
     }
 
-    fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<(Option<Taken>, Vec<gate::Fill>), &'static str> {
+    fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList], defer_slots: bool) -> Result<(Option<Taken>, Vec<gate::Fill>), &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (mut does, steps) = does_of(written, runs);
         // Every fill of the submission, taken or not: one done on the CPU is
@@ -1558,16 +1576,28 @@ impl Host {
         // several threads, a slot always on the same one, in the steps'
         // order.)
         let parts = if ops.len() < 256 { 1 } else { 8 };
-        crate::land::each_under(parts, &|part| {
-            for op in &ops {
-                if let To::Slot(heap, index) = &op.to
-                    && *index as usize / 4 % parts == part
-                {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+        let slots = if defer_slots {
+            Some(Slots {
+                entries: ops.iter().filter_map(|op| match op.to {
+                    To::Slot(heap, index) => Some((heap, index, gpu + op.at, op.len as u32)),
+                    _ => None,
+                }).collect(),
+                between: own.between.clone(),
+                parts,
+            })
+        } else {
+            crate::land::each_under(parts, &|part| {
+                for op in &ops {
+                    if let To::Slot(heap, index) = &op.to
+                        && *index as usize / 4 % parts == part
+                    {
+                        // (A heap that is gone: nothing can read the slot.)
+                        crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+                    }
                 }
-            }
-        });
+            });
+            None
+        };
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         crate::live_diag::add(crate::live_diag::Cost::CardFill, (ops.len() - copies) as u64);
@@ -1603,6 +1633,7 @@ impl Host {
                 cpu,
                 fill_stage_verify: None,
                 fill_stage: None,
+                slots,
             }),
             gated,
         ))
