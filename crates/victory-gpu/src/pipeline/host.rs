@@ -599,6 +599,11 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        if super::sampler_order::on() {
+            // The binding follows register/space/visibility independently of its
+            // position in the serialized array.
+            samplers.sort_unstable_by_key(|s| (s.RegisterSpace, s.ShaderRegister, s.ShaderVisibility.0));
+        }
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -1078,6 +1083,7 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        super::sampler_order::before(device, samplers);
         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
     }
 }

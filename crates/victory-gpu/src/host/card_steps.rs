@@ -127,25 +127,55 @@ pub(super) enum FillTo {
 /// Title memory something in the air writes: the host copy it goes through
 /// (`None`: none, the bytes reach title memory when the flight lands), from,
 /// to, and whether it is the destination of a copy done here.
+#[derive(Clone)]
 pub(super) struct Writer {
     shadow: Option<Arc<Shadow>>,
     from: usize,
     to: usize,
     copy: bool,
+    pub(super) flight: u64,
+    pub(super) fill_producer: Option<Arc<fill_stage::Producer>>,
+}
+
+impl Writer {
+    #[cfg(test)]
+    pub(super) fn test_writer(flight: u64, from: usize, to: usize) -> Self {
+        Self { shadow: None, from, to, copy: false, flight, fill_producer: None }
+    }
+
+    pub(super) fn overlaps(&self, from: usize, to: usize) -> bool {
+        from < to && self.from < self.to && self.from < to && from < self.to
+    }
+
+    pub(super) fn producer_kind(&self) -> &'static str {
+        if self.fill_producer.is_some() {
+            "ordered_copy"
+        } else if self.copy {
+            "card_copy"
+        } else if self.shadow.is_some() {
+            "gpu_write"
+        } else {
+            "relay_write"
+        }
+    }
 }
 
 /// What `items` of the line write.
 pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
     let mut out = Vec::new();
+    let mut number = 0;
     for item in items {
         match item {
             Late::Run(flight) => {
+                number = flight.number;
                 for (shadow, ranges) in &flight.back {
                     out.extend(ranges.iter().map(|&(from, to)| Writer {
                         shadow: Some(shadow.clone()),
                         from,
                         to,
                         copy: false,
+                        flight: number,
+                        fill_producer: flight.fill_producers.iter().find(|p| p.matches(shadow, from, to)).cloned(),
                     }));
                 }
                 for &i in &flight.order {
@@ -155,6 +185,8 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                             from: at,
                             to: at + rows.saturating_sub(1) * pitch + row,
                             copy: false,
+                            flight: number,
+                            fill_producer: None,
                         });
                     }
                 }
@@ -163,14 +195,18 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                     from,
                     to,
                     copy: false,
+                    flight: number,
+                    fill_producer: None,
                 }));
-                out.extend(flight.own.iter().flat_map(Taken::copied));
+                out.extend(flight.own.iter().flat_map(|own| own.copied(number)));
             }
             Late::Write(at, _, bytes) => out.push(Writer {
                 shadow: None,
                 from: *at,
                 to: *at + *bytes,
                 copy: false,
+                flight: number,
+                fill_producer: None,
             }),
             Late::Signal(..) => {}
         }
@@ -184,31 +220,36 @@ pub(super) fn copies(line: &Line) -> Vec<Writer> {
         return Vec::new();
     }
     let flying = line.line.iter().filter_map(|l| match l {
-        Late::Run(flight) => flight.own.as_ref(),
+        Late::Run(flight) => flight.own.as_ref().map(|own| (flight.number, own)),
         _ => None,
     });
     let landing = line.landing.iter().filter(|w| w.copy).map(|w| Writer {
         shadow: w.shadow.clone(),
+        fill_producer: None,
         ..*w
     });
-    flying.flat_map(Taken::copied).chain(landing).collect()
+    flying.flat_map(|(number, own)| own.copied(number)).chain(landing).collect()
 }
 
 /// Whether `runs` refresh another host copy of a destination in `copies`,
 /// or read it in a step that flights are not waited for otherwise
 /// (`Step::Host`): that reads title memory, where the copy is not yet.
 pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
+    copied_read_span(copies, runs).is_some()
+}
+
+pub(super) fn copied_read_span(copies: &[Writer], runs: &[&HostList]) -> Option<(usize, usize)> {
     if copies.is_empty() {
-        return false;
+        return None;
     }
-    runs.iter().any(|list| {
-        list.deferred().copies.iter().any(|step| match step {
+    runs.iter().find_map(|list| {
+        list.deferred().copies.iter().find_map(|step| match step {
             Step::Refresh(shadow, at, len) => copies
                 .iter()
-                .any(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),
-            Step::Host(_, (from, to)) => copies.iter().any(|w| w.from < *to && *from < w.to),
-            _ => false,
-        })
+                .find(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),
+            Step::Host(_, (from, to)) => copies.iter().find(|w| w.from < *to && *from < w.to),
+            _ => None,
+        }).map(|w| (w.from, w.to - w.from))
     })
 }
 
@@ -396,7 +437,7 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
 /// The host copy that holds `[from, to)` on the card once what `writers`
 /// write is there: the one they all write it through, or without any the
 /// one shaders would be given.
-fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
+pub(super) fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
     let mut found: Option<&Arc<Shadow>> = None;
     for w in writers.iter().filter(|w| meet((w.from, w.to), (from, to))) {
         match (&w.shadow, found) {
@@ -654,6 +695,8 @@ pub(super) struct Taken {
     /// The fills of the submission done on the CPU: upload memory, place,
     /// length ([`late`]).
     cpu: Vec<(usize, usize, usize)>,
+    fill_stage_verify: Option<fill_stage::Comparison>,
+    fill_stage: Option<fill_stage::Candidate>,
 }
 
 /// Places the title writes after the submission that reads them was sent.
@@ -703,8 +746,12 @@ mod late {
 
     /// Whether the title was found writing a page of `[from, to)` late.
     pub(super) fn written(from: usize, to: usize) -> bool {
+        with_pages(|written| written(from, to))
+    }
+
+    pub(super) fn with_pages<T>(f: impl FnOnce(&dyn Fn(usize, usize) -> bool) -> T) -> T {
         let pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        pages.as_ref().is_some_and(|p| (from / PAGE..to.div_ceil(PAGE)).any(|page| p.contains(&page)))
+        f(&|from, to| from < to && pages.as_ref().is_some_and(|p| (from / PAGE..to.div_ceil(PAGE)).any(|page| p.contains(&page))))
     }
 
     /// The submission has landed: what the fills of `sent` (place, length,
@@ -1068,6 +1115,21 @@ pub(super) mod gate {
     }
 }
 
+/// The upload destinations and title ranges of the fills covered by a learning refusal.
+pub(super) fn learned_fills(runs: &[&HostList]) -> Vec<(usize, usize, usize)> {
+    let mut fills = Vec::new();
+    for list in runs {
+        let deferred = list.deferred();
+        late::with_pages(|written| {
+            fills.extend(deferred.copies.iter().filter_map(|step| match *step {
+                Step::Fill(dst, src, len, _) if src.checked_add(len).is_some_and(|end| written(src, end)) => Some((dst, src, len)),
+                _ => None,
+            }));
+        });
+    }
+    fills
+}
+
 /// Why a submission is refused for [`late`].
 const WRITTEN_LATE: &str = "a fill reads a place the title was found writing after sending";
 
@@ -1076,17 +1138,66 @@ impl Taken {
         &self.own.list
     }
 
+    pub(super) fn submission_list(&self) -> Option<&HostList> {
+        // The learned-fill snapshot has already been queued at capture.
+        self.fill_stage.is_none().then(|| self.list())
+    }
+
     /// Whether step `i` of `list` is done by this.
     pub(super) fn takes(&self, list: &HostList, i: usize) -> bool {
         self.steps.contains(&(std::ptr::from_ref(list) as usize, i))
     }
 
-    fn copied(&self) -> impl Iterator<Item = Writer> {
-        self.copied.iter().map(|(shadow, from, to)| Writer {
+    pub(super) fn verifying_stage(&self) -> bool {
+        self.fill_stage_verify.is_some()
+    }
+
+    pub(super) fn capture_stage_reference(&mut self) {
+        if let Some(verification) = &mut self.fill_stage_verify {
+            verification.capture();
+        }
+    }
+
+    /// Publish the descriptor slots only after the CPU preparation. A
+    /// source that changed during preparation takes the ordinary read wait
+    /// and fills the original upload slots. The queued prelude writes only
+    /// to its private staging, so a fallback can discard its result.
+    pub(super) fn publish_stage(&self, runs: &[&HostList]) {
+        let Some(candidate) = self.fill_stage.as_ref().filter(|_| !self.verifying_stage()) else {
+            return;
+        };
+        if let Err(reason) = candidate.check() {
+            fill_stage::fallback(reason);
+            let waited = relay_wait(WHY_READ, |line| {
+                blocked_by(&line.written, runs, false).is_none() && !copied_read(&copies(line), runs)
+            });
+            fill_stage::record_wait(waited);
+            for fill in candidate.fills() {
+                let site = candidate.site(fill.source);
+                crate::port::filled(site.start, site.len);
+                copy_mapped(fill.dst as *mut u8, site.start as *const u8, site.len, false);
+            }
+            return;
+        }
+        // SAFETY: the owned staging buffer is live through landing.
+        let gpu = unsafe { self.own.between.GetGPUVirtualAddress() };
+        for fill in candidate.fills() {
+            let (heap, index) = fill.slot;
+            let len = candidate.site(fill.source).len;
+            let offset = candidate.offset(fill.source);
+            crate::descriptor::constant_slot(heap, index, &self.own.between, gpu + offset, len as u32);
+        }
+        fill_stage::staged(candidate.fills().len());
+    }
+
+    fn copied(&self, flight: u64) -> impl Iterator<Item = Writer> {
+        self.copied.iter().map(move |(shadow, from, to)| Writer {
             shadow: Some(shadow.clone()),
             from: *from,
             to: *to,
             copy: true,
+            flight,
+            fill_producer: None,
         })
     }
 
@@ -1094,6 +1205,9 @@ impl Taken {
     pub(super) fn landed(self) {
         if let Some(back) = &self.own.back {
             late::landed(&self.sent, back);
+            if let Some(verification) = self.fill_stage_verify {
+                verification.landed(back);
+            }
         }
         late::landed_cpu(&self.cpu);
         // The host copies its steps held go; its commands stay until the
@@ -1104,24 +1218,79 @@ impl Taken {
 }
 
 impl Host {
+    pub(super) fn stage_learned_fills(&self, runs: &[&HostList]) -> Option<Taken> {
+        match self.stage_learned(runs) {
+            Ok(taken) => taken,
+            Err(reason) => {
+                fill_stage::fallback(reason);
+                None
+            }
+        }
+    }
+
+    fn stage_learned(&self, runs: &[&HostList]) -> Result<Option<Taken>, fill_stage::Fallback> {
+        use fill_stage::Fallback;
+        let Some(candidate) = fill_stage::Candidate::capture(runs)? else {
+            return Ok(None);
+        };
+        let verify = fill_stage::verify();
+        let reads = candidate.reads(BETWEEN)?;
+        let end = reads.last().map_or(0, |&(_, _, at, len)| at + len);
+        let own = self.own_list().ok_or(Fallback::Allocation)?;
+        if verify && own.back.is_none() {
+            return Err(Fallback::Allocation);
+        }
+        // SAFETY: the live source is a default-heap buffer. Every prior
+        // producer was sent in an earlier Execute call and its buffer decays
+        // to COMMON. The read ranges and aligned staging offsets are checked.
+        record(true, &own.list.list, &own.between, &reads, &[]);
+        if verify {
+            // SAFETY: the staging buffer is in COPY_SOURCE after record.
+            let back = own.back.as_ref().ok_or(Fallback::Allocation)?;
+            unsafe { own.list.list.CopyBufferRegion(back, 0, &own.between, 0, end) };
+        }
+        own.list.close();
+        candidate.check()?;
+        let commands = own.list.list.cast::<ID3D12CommandList>().map_err(|_| Fallback::Allocation)?;
+        // SAFETY: the submission lock orders this copy after the certified
+        // producer and before any consumer refresh uploads or title lists.
+        // The consumer's usual host fence covers it and owns the resources.
+        unsafe { self.queue.ExecuteCommandLists(&[Some(commands)]) };
+        let steps = if verify {
+            Default::default()
+        } else {
+            candidate.fills().iter().map(|fill| (fill.list, fill.step)).collect()
+        };
+        Ok(Some(Taken {
+            own,
+            steps,
+            copied: Vec::new(),
+            sent: Vec::new(),
+            cpu: Vec::new(),
+            fill_stage_verify: verify.then(|| fill_stage::Comparison::new(&candidate, end)),
+            fill_stage: Some(candidate),
+        }))
+    }
+
     /// With flights in the air: if what keeps `runs` from being prepared
     /// now is reads of title memory that can all be done on the card
     /// ([`stage`]), the list that does them. `None` if nothing is in the
     /// way or the old wait is due. Under the submission lock.
-    pub(super) fn card_steps(&self, runs: &[&HostList]) -> (Option<Taken>, Vec<gate::Fill>) {
+    pub(super) fn card_steps(&self, runs: &[&HostList]) -> (Option<Taken>, Vec<gate::Fill>, bool) {
         if stage() == 0 || !relay_exact() {
-            return (None, Vec::new());
+            return (None, Vec::new(), false);
         }
         let (written, copies) = {
             let line = line();
             if line.written.is_empty() {
-                return (None, Vec::new());
+                return (None, Vec::new(), false);
             }
             (line.written.clone(), copies(&line))
         };
+        let _live = crate::live_diag::timer(crate::live_diag::Cost::CardSteps);
         let looked = crate::timeline::span("steps on the card: whether in the way");
         if blocked_by(&written, runs, false).is_none() {
-            return (None, Vec::new());
+            return (None, Vec::new(), false);
         }
         let read = copied_read(&copies, runs);
         looked.end();
@@ -1131,13 +1300,13 @@ impl Host {
             self.take_steps(&written, runs)
         };
         match taken {
-            Ok(taken) => taken,
+            Ok((taken, gated)) => (taken, gated, false),
             Err(why) => {
                 DONE[3].fetch_add(1, Ordering::Relaxed);
+                crate::live_diag::add(crate::live_diag::Cost::CardRefused, 1);
                 #[cfg(feature = "diagnostics")]
                 refused(why);
-                let _ = why;
-                (None, Vec::new())
+                (None, Vec::new(), why == WRITTEN_LATE)
             }
         }
     }
@@ -1198,6 +1367,7 @@ impl Host {
             let mut all = writers(&line.line);
             all.extend(line.landing.iter().map(|w| Writer {
                 shadow: w.shadow.clone(),
+                fill_producer: w.fill_producer.clone(),
                 ..*w
             }));
             all
@@ -1261,6 +1431,8 @@ impl Host {
                         from: dst,
                         to: dst + len,
                         copy: true,
+                        flight: 0,
+                        fill_producer: None,
                     });
                     held.clear();
                     To::Copy(to, dst)
@@ -1364,6 +1536,8 @@ impl Host {
         });
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
+        crate::live_diag::add(crate::live_diag::Cost::CardFill, (ops.len() - copies) as u64);
+        crate::live_diag::add(crate::live_diag::Cost::CardCopy, copies as u64);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
         DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -1393,6 +1567,8 @@ impl Host {
                 copied,
                 sent,
                 cpu,
+                fill_stage_verify: None,
+                fill_stage: None,
             }),
             gated,
         ))
@@ -1781,7 +1957,7 @@ mod tests {
     /// before it lands.
     #[test]
     fn what_no_host_copy_holds_is_refused() {
-        let writers = [Writer { shadow: None, from: 100, to: 108, copy: false }];
+        let writers = [Writer::test_writer(0, 100, 108)];
         assert!(holder(&writers, 104, 120).is_err());
     }
 
@@ -1799,6 +1975,7 @@ mod tests {
             card: None,
             back: Vec::new(),
             own: None,
+            fill_producers: Vec::new(),
             texture_back_ranges: vec![(100, 108)],
         };
         let writers = writers(&[Late::Run(flight)]);

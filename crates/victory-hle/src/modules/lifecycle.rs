@@ -110,8 +110,8 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let (ex_style, style, x, y, width, height) = window_geometry(ex_style, style, parent, x, y, width, height);
+    // SAFETY: the title's window arguments with adjusted geometry and styles.
     let hwnd = unsafe {
         wm::CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
@@ -136,8 +136,8 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let (ex_style, style, x, y, width, height) = window_geometry(ex_style, style, parent, x, y, width, height);
+    // SAFETY: the title's window arguments with adjusted geometry and styles.
     let hwnd = unsafe {
         wm::CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
@@ -145,6 +145,27 @@ pub extern "system" fn CreateWindowExA(
     };
     hook(hwnd);
     hwnd
+}
+
+fn borderless_candidate(parent: HWND, style: u32, ex_style: u32, width: i32, height: i32) -> bool {
+    parent.is_null() && style & wm::WS_CHILD == 0 && ex_style & wm::WS_EX_TOOLWINDOW == 0
+        && (width == wm::CW_USEDEFAULT || (width >= 320 && height >= 200))
+}
+
+fn window_geometry(ex_style: u32, style: u32, parent: HWND, x: i32, y: i32, width: i32, height: i32)
+    -> (u32, u32, i32, i32, i32, i32)
+{
+    if victory_gpu::borderless_fullscreen()
+        && borderless_candidate(parent, style, ex_style, width, height)
+        && let Some((x, y, width, height)) = victory_gpu::borderless_monitor_rect(x, y)
+    {
+        let chrome = wm::WS_CAPTION | wm::WS_THICKFRAME | wm::WS_MINIMIZEBOX | wm::WS_MAXIMIZEBOX | wm::WS_SYSMENU;
+        let edges = wm::WS_EX_DLGMODALFRAME | wm::WS_EX_CLIENTEDGE | wm::WS_EX_STATICEDGE | wm::WS_EX_WINDOWEDGE;
+        tracing::info!(x, y, width, height, "title window created as borderless fullscreen");
+        return (ex_style & !edges, (style & !chrome) | wm::WS_POPUP, x, y, width, height);
+    }
+    let (x, y, width, height) = fit(parent, x, y, width, height);
+    (ex_style, style, x, y, width, height)
 }
 
 /// A console title sizes its window to its render target (
@@ -486,6 +507,16 @@ mod tests {
         let r: Routine = recording_routine;
         constrain_then_suspend(&[(1, r, 10), (2, r, 11)], &[(3, r, 20), (4, r, 21)]);
         assert_eq!(*CALLS.lock().unwrap(), [(10, 1), (11, 1), (20, 1), (21, 1)]);
+    }
+
+    #[test]
+    fn borderless_selects_large_top_level_windows() {
+        let top = std::ptr::null_mut();
+        assert!(borderless_candidate(top, wm::WS_OVERLAPPEDWINDOW, 0, 1920, 1080));
+        assert!(borderless_candidate(top, 0, 0, wm::CW_USEDEFAULT, 0));
+        assert!(!borderless_candidate(top, wm::WS_CHILD, 0, 1920, 1080));
+        assert!(!borderless_candidate(top, 0, wm::WS_EX_TOOLWINDOW, 1920, 1080));
+        assert!(!borderless_candidate(top, wm::WS_VISIBLE, 0, 100, 50));
     }
 
     #[test]

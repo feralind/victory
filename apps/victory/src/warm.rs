@@ -45,6 +45,8 @@ fn warm(
     start_worker: impl Fn(&[usize], &std::fs::File) -> Result<Child> + Sync,
 ) -> Result<()> {
     let began = Instant::now();
+    let durable = known::warm_library();
+    let fingerprint = if durable { format!("library-{fingerprint}") } else { fingerprint.to_owned() };
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
     let keys = known::keys(dir);
@@ -54,7 +56,7 @@ fn warm(
     let mut history = HashMap::new();
     for (attempt, line) in listed.lines().enumerate() {
         let mut fields = line.split(' ');
-        if fields.next() == Some(fingerprint)
+        if fields.next() == Some(fingerprint.as_str())
             && let (Some(status @ ("made" | "refused")), Some(key), None) =
                 (fields.next(), fields.next(), fields.next())
         {
@@ -68,7 +70,8 @@ fn warm(
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            (again || !matches!(history.get(key), Some((true, _)))) && !bad.contains(key) && (!used || early.contains(key))
+            (durable || again || !matches!(history.get(key), Some((true, _))))
+                && !bad.contains(key) && (!used || early.contains(key))
         })
         .collect();
     // Untried keys first (used ones first among those), then the oldest
@@ -79,7 +82,11 @@ fn warm(
     });
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    // A durable worker opens the preceding worker's checkpoint before adding to it.
+    let jobs = if durable { 1 } else { jobs.unwrap_or(cores * 2 / 3).max(1) };
+    if durable {
+        println!("warming the host pipeline library (one writer)");
+    }
     println!(
         "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes",
         keys.len(),
@@ -99,6 +106,7 @@ fn warm(
     run_batches(
         &all,
         jobs,
+        durable,
         |these| start_worker(these, &log),
         |n, ms, there| {
             if ms >= SLOW_MS {
@@ -148,6 +156,7 @@ fn warm(
 fn run_batches(
     all: &[usize],
     jobs: usize,
+    durable: bool,
     start: impl Fn(&[usize]) -> Result<Child> + Sync,
     each: impl Fn(usize, f64, bool) + Sync,
     bad: impl Fn(usize, String) + Sync,
@@ -160,22 +169,30 @@ fn run_batches(
         for _ in 0..jobs.min(chunks.len()) {
             s.spawn(|| {
                 while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let mut rest = chunk;
+                    let mut rest = chunk.to_vec();
                     while !rest.is_empty() {
                         if failure.get().is_some() {
                             return;
                         }
-                        let outcome = start(rest)
+                        let outcome = start(&rest)
                             .context("could not start warm worker")
-                            .and_then(|process| child(process, &each));
+                            .and_then(|process| child(process, durable, &each));
                         match outcome {
                             Ok(Some((made, why))) => {
-                                let remaining = &rest[made.min(rest.len())..];
-                                let Some((&n, after)) = remaining.split_first() else {
+                                if made >= rest.len() {
+                                    if durable {
+                                        let _ = failure.set(anyhow::anyhow!("warm worker stopped during checkpoint: {why}"));
+                                        return;
+                                    }
                                     break;
-                                };
-                                bad(n, why);
-                                rest = after;
+                                }
+                                bad(rest[made], why);
+                                if durable {
+                                    // The worker lost its uncheckpointed prefix. Retry it.
+                                    rest.remove(made);
+                                } else {
+                                    rest.drain(..=made);
+                                }
                             }
                             Ok(None) => break,
                             Err(error) => {
@@ -218,7 +235,7 @@ fn start_worker(these: &[usize], log: &std::fs::File) -> Result<Child> {
 }
 
 /// On abnormal exit, return the number of reports before the failure and the exit reason.
-fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<Option<(usize, String)>> {
+fn child(mut process: Child, durable: bool, mut each: impl FnMut(usize, f64, bool)) -> Result<Option<(usize, String)>> {
     let Some(out) = process.stdout.take() else {
         let _ = process.kill();
         process.wait().context("warm worker stdout unavailable, failed to reap worker")?;
@@ -228,6 +245,7 @@ fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<O
     let (heard, over) = (Mutex::new(Instant::now()), AtomicBool::new(false));
     let hung = AtomicBool::new(false);
     let mut made = 0;
+    let mut pending = Vec::new();
     std::thread::scope(|s| {
         s.spawn(|| {
             while !over.load(Ordering::Relaxed) {
@@ -247,7 +265,11 @@ fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<O
                 && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse())
             {
                 made += 1;
-                each(n, ms, there == "1");
+                if durable {
+                    pending.push((n, ms, there == "1"));
+                } else {
+                    each(n, ms, there == "1");
+                }
             }
         }
         over.store(true, Ordering::Relaxed);
@@ -255,9 +277,16 @@ fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<O
     let status = lock(&process).wait();
     let well = status.as_ref().is_ok_and(|s| s.success());
     if well {
+        for (n, ms, there) in pending {
+            each(n, ms, there);
+        }
         return Ok(None);
     }
-    let why = if hung.load(Ordering::Relaxed) {
+    let timed_out = hung.load(Ordering::Relaxed);
+    if durable && !timed_out && status.as_ref().ok().and_then(|s| s.code()) == Some(1) {
+        anyhow::bail!("warm library worker setup or checkpoint failed, see warm-log.txt");
+    }
+    let why = if timed_out {
         format!("hung for {} s", LONGEST.as_secs())
     } else {
         status.map_or_else(|e| e.to_string(), |s| format!("{s}"))
@@ -280,8 +309,11 @@ fn make(dir: &Path, these: &str) -> Result<()> {
         let worker = std::thread::Builder::new().name("victory-warm".into()).stack_size(STACK).spawn_scoped(scope, || -> Result<()> {
         let cfg = victory_core::Config::load()?;
         victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
+        let writer = known::warm_library().then(|| known::open_warm_library(dir.to_path_buf())).transpose()?;
         let mut out = std::io::stdout();
+        let mut reported = 0;
         known::make(dir, &these, |n, came| {
+            reported += usize::from(came.is_some());
             if let Some((_, false)) = came {
                 // (In the warm log, after what the host or the translator said of it.)
                 tracing::warn!(pipeline = n, "no host pipeline made");
@@ -295,7 +327,11 @@ fn make(dir: &Path, these: &str) -> Result<()> {
                 std::process::exit(1);
             }
         });
-        // Without what a run's end does (nothing to save, the host's threads).
+        if let Some(_writer) = writer {
+            anyhow::ensure!(reported == these.len(), "warm pipeline book is missing requested entries");
+            known::save_warm_library()?;
+        }
+        // Without waiting for the host's threads.
         let _ = out.flush();
         std::process::exit(0)
     })?;
@@ -354,6 +390,7 @@ mod tests {
         let result = run_batches(
             &[7, 8, 9],
             1,
+            false,
             |_| {
                 starts.fetch_add(1, Ordering::Relaxed);
                 Ok(Command::new(&missing).spawn()?)
@@ -374,6 +411,7 @@ mod tests {
         let error = run_batches(
             &[1, 2],
             1,
+            false,
             |_| fake_child("exit /b 0", Stdio::null()),
             |_, _, _| panic!("unexpected completion"),
             |_, _| panic!("unexpected bad pipeline"),
@@ -389,6 +427,7 @@ mod tests {
         run_batches(
             &[7, 8, 9],
             1,
+            false,
             |rest| match rest {
                 [7, 8, 9] => fake_child("echo made 7 3.5 1&exit /b 7", Stdio::piped()),
                 [9] => fake_child("echo made 9 2.0 0", Stdio::piped()),
@@ -406,6 +445,39 @@ mod tests {
     }
 
     #[test]
+    fn durable_batch_retries_an_uncheckpointed_prefix() {
+        let done = Mutex::new(Vec::new());
+        let bad = Mutex::new(Vec::new());
+        run_batches(
+            &[7, 8, 9],
+            1,
+            true,
+            |rest| match rest {
+                [7, 8, 9] => fake_child("echo made 7 3.5 1&exit /b 7", Stdio::piped()),
+                [7, 9] => fake_child("echo made 7 2.0 1&echo made 9 2.0 1", Stdio::piped()),
+                _ => panic!("unexpected batch {rest:?}"),
+            },
+            |n, ms, kept| lock(&done).push((n, ms, kept)),
+            |n, _| lock(&bad).push(n),
+        ).unwrap();
+        assert_eq!(*lock(&done), [(7, 2.0, true), (9, 2.0, true)]);
+        assert_eq!(*lock(&bad), [8]);
+    }
+
+    #[test]
+    fn checkpoint_failure_records_no_success_or_bad_key() {
+        let error = run_batches(
+            &[7, 8],
+            1,
+            true,
+            |_| fake_child("echo made 7 2.0 1&exit /b 1", Stdio::piped()),
+            |_, _, _| panic!("uncheckpointed pipeline reported as saved"),
+            |_, _| panic!("checkpoint failure marked a pipeline bad"),
+        ).unwrap_err();
+        assert!(format!("{error:#}").contains("setup or checkpoint failed"));
+    }
+
+    #[test]
     fn startup_failure_preserves_another_workers_completion() {
         // Hold the failed start until its peer has reported the only key in its chunk.
         let keys: Vec<_> = (0..=AT_ONCE).collect();
@@ -414,6 +486,7 @@ mod tests {
         let error = run_batches(
             &keys,
             2,
+            false,
             |chunk| {
                 if chunk[0] == 0 {
                     assert_eq!(lock(&received).recv_timeout(Duration::from_secs(5)).unwrap(), AT_ONCE);

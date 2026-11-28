@@ -406,6 +406,7 @@ fn serialize(device: &ID3D12Device, sig: &Sig) -> windows::core::Result<ID3D12Ro
         let blob = blob.ok_or_else(Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        crate::pipeline::sampler_order::before(device, &sig.samplers);
         device.CreateRootSignature(0, bytes)
     }
 }

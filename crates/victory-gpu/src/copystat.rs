@@ -131,6 +131,11 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
+    /// Calls and nanoseconds spent checking whether one page is writable.
+    WritePageQueries,
+    WritePageNs,
+    WriteRegionQueries,
+    WriteRegionNs,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
@@ -1156,6 +1161,7 @@ pub(crate) fn recorded(started: std::time::Instant) {
     crate::timeline::called(took);
     add(C::RecordCalls, 1);
     add(C::RecordNs, ns);
+    crate::live_diag::add(crate::live_diag::Cost::Record, ns);
     if !RECORDED_SINCE.load(Relaxed) && !RECORDED_SINCE.swap(true, Relaxed) {
         let began = now_us().saturating_sub(ns / 1000);
         add(C::UntilRecordUs, began.saturating_sub(PRESENTED_AT.load(Relaxed)));
@@ -1304,6 +1310,16 @@ pub(crate) fn log(frames: f64) {
         mb(c[C::TexChanged as usize]),
         c[C::TexHot as usize],
     );
+    let (page, region) = (c[C::WritePageQueries as usize], c[C::WriteRegionQueries as usize]);
+    if page + region > 0.0 {
+        tracing::info!(
+            "write protection queries per frame: {:.1} working set ({:.3} ms), {:.1} region ({:.3} ms)",
+            page,
+            c[C::WritePageNs as usize] / 1e6,
+            region,
+            c[C::WriteRegionNs as usize] / 1e6,
+        );
+    }
     tracing::info!(
         "recording per frame ({frames:.0} frames): {:.0} list calls {:.1} ms (all recording \
          threads); {:.1} ms waiting for pipelines; dynamic slots: {:.0} tables asked, {:.0} \

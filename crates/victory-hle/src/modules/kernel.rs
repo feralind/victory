@@ -430,8 +430,23 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
     let priority = if as_set { priority } else { title_priority(priority) };
-    // SAFETY: the title passes a thread handle.
-    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
+    use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetProcessIdOfThread};
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    // SAFETY: the title passes a thread handle; Windows validates it.
+    let result = unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) };
+    if result != 0 && victory_core::scheduling::title_thread_policy_active() {
+        // Some title threads start in a CRT thunk. Cover those that set a
+        // priority here, including the title's streaming pager.
+        // SAFETY: thread ownership and last error are queried through Win32.
+        unsafe {
+            let error = GetLastError();
+            if GetProcessIdOfThread(thread) == GetCurrentProcessId() {
+                victory_core::scheduling::title_thread(thread);
+            }
+            SetLastError(error);
+        }
+    }
+    result
 }
 
 pub(crate) fn module() -> HleModule {

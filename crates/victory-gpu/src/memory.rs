@@ -773,6 +773,9 @@ impl Memory {
                 && !self.pages.contains_key(&page)
             {
                 self.copies[k].refresh(list, at, n);
+                if crate::host::fill_trace::on() {
+                    list.fill_trace_note(at as usize, n as usize, "raw-write", 0);
+                }
                 self.copies[k].gpu_writes(list, at, n);
                 self.stats.back += 1;
             }

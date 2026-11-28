@@ -153,9 +153,13 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
+    #[cfg(not(feature = "diagnostics"))]
+    let _live = crate::live_diag::timer(crate::live_diag::Cost::Record);
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    let _pipeline = crate::host::fill_trace::on().then(|| crate::host::fill_trace::using_pipeline(state.fill_trace_pipeline()));
+    f(list, &mut state);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -277,6 +281,27 @@ fn fresh_list() -> Option<crate::host::HostList> {
     match idle {
         Some(Idle(list, _)) => Some(list),
         None => crate::host::host().and_then(|h| h.new_list().ok()),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn fill_trace_submit(queue: usize, lists: &[This]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let title_submit = NEXT.fetch_add(1, Ordering::Relaxed) + 1;
+    for &this in lists {
+        if this.is_null() {
+            continue;
+        }
+        // SAFETY: the title passed its lists to ExecuteCommandLists.
+        let list = unsafe { &*this.cast::<List>() };
+        let id = crate::host::fill_trace::ListId { queue, list: this as usize, title_submit };
+        for part in &list.earlier {
+            part.host.fill_trace_list(id);
+        }
+        if let Some(host) = &list.host {
+            host.fill_trace_list(id);
+        }
     }
 }
 
@@ -942,7 +967,8 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             let same = windows::core::Interface::as_raw(to) == windows::core::Interface::as_raw(from);
             // A source the title fills itself is uploaded first (upstream
             // PR #671): a copy read whatever the host texture held.
-            if crate::texture::title_written(from) {
+            let bc_synced = list.bc_uav_read(src);
+            if !bc_synced && crate::texture::title_written(from) {
                 crate::texture::upload(list, src, from);
             }
             // Depth textures shaders also write: what they wrote, first.
@@ -1105,7 +1131,8 @@ extern "system" fn copy_texture_region(
                 && dst.kind != FOOTPRINT
                 && src.footprint.offset as u32 == dst.footprint.offset as u32;
             list.twin_use(src.resource, false, false);
-            if crate::texture::title_written(texture) {
+            let bc_synced = list.bc_uav_read(src.resource);
+            if !bc_synced && crate::texture::title_written(texture) {
                 crate::texture::upload(list, src.resource, texture);
             }
             if !same {
@@ -1533,6 +1560,12 @@ extern "system" fn resolve_queries(
     };
     if end > size {
         return;
+    }
+    #[cfg(windows)]
+    if crate::host::fill_trace::on()
+        && let Some(list) = host_list(this)
+    {
+        list.fill_trace_note(data as usize + offset as usize, (end - offset) as usize, "query-resolve", _heap as usize);
     }
     for i in 0..u64::from(count) {
         // Wider results are written as 8-byte pieces.

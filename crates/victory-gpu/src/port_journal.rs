@@ -39,6 +39,17 @@ pub(crate) fn on() -> bool {
     crate::watch::port_journal()
 }
 
+/// VICTORY_DESC_SYNC_AT_SUBMIT=1 requests heap rounds independently of the
+/// write-watch journal. Default off.
+pub(crate) fn desc_sync_at_submit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_DESC_SYNC_AT_SUBMIT"))
+}
+
+pub(crate) fn heaps_on() -> bool {
+    on() || desc_sync_at_submit()
+}
+
 // ---------------------------------------------------------------------------
 // The heaps' records: rounds asked for at the title's submit.
 
@@ -85,7 +96,7 @@ pub(crate) fn prep_wrote() {
 /// The round the submission about to be prepared needs ([`mark`], at least
 /// [`PREP_FLOOR`]); 0 if none is known (or the switch is off).
 pub(crate) fn needed() -> u64 {
-    if !on() {
+    if !heaps_on() {
         return 0;
     }
     match mark() {
@@ -122,6 +133,7 @@ pub(crate) const LATE_ROUNDS: usize = 8;
 pub(crate) fn heaps_waited(ns: u64, on: bool) {
     let (time, count) = if on { (HEAPS_NS_ON, HEAPS_ON) } else { (HEAPS_NS_OFF, HEAPS_OFF) };
     STATS[time].fetch_add(ns, Relaxed);
+    crate::live_diag::add(crate::live_diag::Cost::Descriptors, ns);
     STATS[count].fetch_add(1, Relaxed);
 }
 
@@ -131,7 +143,7 @@ fn named() -> bool {
     if crate::ab::bit("VICTORY_PORT_JOURNAL").is_some() {
         return true;
     }
-    on()
+    heaps_on()
 }
 
 /// Renderer port #7's line of the frame lines, per frame.
@@ -145,8 +157,9 @@ pub(crate) fn line(frames: f64) {
     // The heaps' wait per frame, with the switch and without (an A/B line
     // covers both).
     let (on_ms, off_ms) = (s[HEAPS_NS_ON] / 1e6 / f, s[HEAPS_NS_OFF] / 1e6 / f);
+    let mode = if desc_sync_at_submit() { "VICTORY_DESC_SYNC_AT_SUBMIT=1" } else { "VICTORY_PORT_JOURNAL=1" };
     tracing::info!(
-        "renderer port 7 (VICTORY_PORT_JOURNAL=1) per frame: heaps' records: the lane waited {on_ms:.2} ms ({:.1} preparings) with \
+        "renderer port 7 ({mode}) per frame: heaps' records: the lane waited {on_ms:.2} ms ({:.1} preparings) with \
          the switch, {off_ms:.2} ms ({:.1}) without; {:.1} rounds asked for at the title's submit, {:.1} preparings found theirs \
          asked earlier, {:.1} asked it at the preparing, {:.1} had no mark; {:.1} preparings wrote a heap's memory; journal: {}",
         s[HEAPS_ON] / f,

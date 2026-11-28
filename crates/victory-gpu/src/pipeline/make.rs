@@ -87,6 +87,10 @@ impl Pending {
         }
     }
 
+    pub(super) fn is_pending(&self) -> bool {
+        self.made.get().is_none()
+    }
+
     pub(super) fn key(&self) -> &str {
         &self.key
     }
@@ -326,11 +330,12 @@ fn wait(p: &Pending, frame: u64) {
             }
         }
     }
-    #[cfg(feature = "diagnostics")]
-    crate::copystat::add(
-        crate::copystat::C::PipelineWaitUs,
-        started.elapsed().as_micros() as u64,
-    );
+    if cfg!(feature = "diagnostics") || crate::live_diag::on() {
+        let took = started.elapsed();
+        crate::live_diag::time(crate::live_diag::Cost::Pipeline, took);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::PipelineWaitUs, took.as_micros() as u64);
+    }
 }
 
 const NOT_QUEUED: u8 = 0;
@@ -506,6 +511,7 @@ fn workers() -> bool {
                 .name(format!("victory-pipelines-{i}"))
                 .stack_size(PIPELINE_STACK)
                 .spawn(move || {
+                    victory_core::scheduling::background_worker();
                     // Below the title's own threads (loading, recording),
                     // and the streaming one, which is below normal itself
                     // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).

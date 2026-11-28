@@ -1516,29 +1516,54 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some(answer)
 }
 
-/// Whether nothing of `[start, end)` was written that a copy with the notes
-/// `copied` (the asking after which each page from page `base` on was taken)
-/// and `ranged` (the asking after which a range that holds this one was
-/// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
-/// asked: the submission's asking covers the range, or its blocks are known
-/// by their bits. `false` if something would have to be asked.
-pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
-    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    // The bits first, then the journal, as in `writes`.
-    let known = published(start, end);
-    #[cfg(feature = "diagnostics")]
-    if known {
-        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+/// A shared journal guard reused by one chunk of refresh proofs. Release it
+/// before refreshing a copy, which can ask and take the journal exclusively.
+#[derive(Default)]
+pub(crate) struct ReadJournal(Option<std::sync::RwLockReadGuard<'static, Journal>>);
+
+impl ReadJournal {
+    pub(crate) fn release(&mut self) {
+        self.0 = None;
     }
-    let j = journal();
-    if !known && !j.ahead.holds(first, last) {
-        return false;
+
+    /// A copy can take the journal while it holds one of its locks. Never
+    /// wait in the opposite order. On contention, release the journal and
+    /// let the proof acquire it again after taking the copy's lock.
+    pub(crate) fn lock_shadow<'a, T>(&mut self, lock: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
+        if self.0.is_some() {
+            match lock.try_lock() {
+                Ok(guard) => return guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => self.release(),
+            }
+        }
+        lock.lock().unwrap_or_else(|e| e.into_inner())
     }
-    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
-        return false;
-    };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+
+    /// Whether nothing of `[start, end)` was written that a copy with the notes
+    /// `copied` (the asking after which each page from page `base` on was taken)
+    /// and `ranged` (the asking after which a range that holds this one was
+    /// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
+    /// asked: the submission's asking covers the range, or its blocks are known
+    /// by their bits. `false` if something would have to be asked.
+    pub(crate) fn nothing_new(&mut self, start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        // Read the live guard bits for every proof, including when reusing the lock.
+        let known = published(start, end);
+        #[cfg(feature = "diagnostics")]
+        if known {
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+        }
+        let j = self.0.get_or_insert_with(journal);
+        if !known && !j.ahead.holds(first, last) {
+            return false;
+        }
+        let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+            return false;
+        };
+        (ranged != 0 || taken.iter().all(|&at| at != 0))
+            && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+    }
 }
 
 impl Tracked {
@@ -3977,6 +4002,9 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    if crate::host::fill_trace::track_resources() {
+        crate::host::fill_trace::xmem_freed(at, len);
+    }
     if len != 0 {
         let last = at.saturating_add(len).div_ceil(BLOCK);
         forget_views(at / BLOCK, last);
@@ -4187,6 +4215,9 @@ pub(crate) fn install() {
                     && r.ExceptionInformation[0] == READ
                     && came_back(r.ExceptionInformation[1], false) =>
                 {
+                    if crate::host::fill_trace::on() {
+                        crate::host::fill_trace::access("cpu-read-fault", r.ExceptionInformation[1], 1, r.ExceptionAddress as usize);
+                    }
                     EXCEPTION_CONTINUE_EXECUTION
                 }
                 None => EXCEPTION_CONTINUE_SEARCH,
@@ -4221,6 +4252,12 @@ pub(crate) fn install() {
             if opened != 0 {
                 // Renderer port #2's fallback says who wrote a block of the heap.
                 crate::port_descriptors::faulted(at, r.ExceptionAddress as usize);
+                if ours.is_none() {
+                    crate::host::fill_trace::stage_write_fault(at);
+                    if crate::host::fill_trace::on() {
+                        crate::host::fill_trace::access("cpu-write-fault", at, 1, r.ExceptionAddress as usize);
+                    }
+                }
                 #[cfg(feature = "diagnostics")]
                 {
                     crate::copystat::add(crate::copystat::C::GuardFaults, 1);
@@ -4242,9 +4279,10 @@ pub(crate) fn install() {
         }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
-    // SAFETY: the handler only touches our guard state and protections.
-    ONCE.call_once(|| unsafe {
-        AddVectoredExceptionHandler(1, Some(on_write));
+    ONCE.call_once(|| {
+        fast_page_query(); // Read the setting before the handler can run.
+        // SAFETY: the handler only touches our guard state and protections.
+        unsafe { AddVectoredExceptionHandler(1, Some(on_write)) };
     });
 }
 
@@ -4292,6 +4330,68 @@ fn not_rearmed(at: Option<usize>) {
 
 /// Whether `at` is committed read-write memory now.
 fn writable(at: usize) -> bool {
+    writable_with(at, fast_page_query())
+}
+
+/// `VICTORY_FAST_PAGE_QUERY=1` uses the working set for single-page write
+/// checks. Off by default. Region and guard re-arm queries need more metadata.
+fn fast_page_query() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FAST_PAGE_QUERY").is_some_and(|v| v == "1"))
+}
+
+/// Queries the protection of one page without scanning the rest of its region.
+fn working_set_protection(at: usize) -> Option<u32> {
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let mut info = PSAPI_WORKING_SET_EX_INFORMATION {
+        VirtualAddress: (at / KERNEL_PAGE * KERNEL_PAGE) as *mut _,
+        ..Default::default()
+    };
+    // SAFETY: current process and a buffer for one PSAPI record.
+    let ok = unsafe {
+        K32QueryWorkingSetEx(GetCurrentProcess(), (&raw mut info).cast(), size_of_val(&info) as u32)
+    };
+    // SAFETY: Flags is the integer representation of the returned union.
+    let flags = unsafe { info.VirtualAttributes.Flags };
+    // PSAPI_WORKING_SET_EX_BLOCK: Valid is bit 0, Win32Protection is bits 4..=14.
+    (ok != 0 && flags & 1 != 0).then_some(((flags >> 4) & 0x7ff) as u32)
+}
+
+fn writable_with(at: usize, fast: bool) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE};
+    #[cfg(feature = "diagnostics")]
+    use crate::copystat::{C, add};
+
+    if fast {
+        #[cfg(feature = "diagnostics")]
+        let began = std::time::Instant::now();
+        let protection = working_set_protection(at);
+        #[cfg(feature = "diagnostics")]
+        {
+            add(C::WritePageNs, began.elapsed().as_nanos() as u64);
+            add(C::WritePageQueries, 1);
+        }
+        // Nonresident and unusual protections use the authoritative region query.
+        match protection {
+            Some(PAGE_READWRITE) => return true,
+            Some(PAGE_READONLY) => return false,
+            _ => {}
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    let began = std::time::Instant::now();
+    let writable = writable_by_region(at);
+    #[cfg(feature = "diagnostics")]
+    {
+        add(C::WriteRegionNs, began.elapsed().as_nanos() as u64);
+        add(C::WriteRegionQueries, 1);
+    }
+    writable
+}
+
+fn writable_by_region(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
     };
@@ -4300,6 +4400,81 @@ fn writable(at: usize) -> bool {
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
+}
+
+#[cfg(test)]
+mod page_query_tests {
+    use super::{KERNEL_PAGE, working_set_protection, writable_with};
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_COPY, FILE_MAP_READ, FILE_MAP_WRITE, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+        MapViewOfFile, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, UnmapViewOfFile, VirtualAlloc,
+        VirtualFree, VirtualProtect,
+    };
+
+    fn check(at: usize, expected: bool) {
+        let region = writable_with(at, false);
+        assert_eq!(region, expected);
+        assert_eq!(writable_with(at, true), region);
+    }
+
+    #[test]
+    fn page_query_matches_region_for_private_pages() {
+        // SAFETY: reserve two pages and commit only the first.
+        let pages = unsafe { VirtualAlloc(std::ptr::null(), 2 * KERNEL_PAGE, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!pages.is_null());
+        assert_eq!(unsafe { VirtualAlloc(pages, KERNEL_PAGE, MEM_COMMIT, PAGE_READWRITE) }, pages);
+        let at = pages as usize + 1;
+        assert_eq!(working_set_protection(at), None, "untouched committed page");
+        check(at, true);
+        assert_eq!(working_set_protection(at + KERNEL_PAGE), None, "reserved page");
+        check(at + KERNEL_PAGE, false);
+        // SAFETY: the byte belongs to our committed read-write page.
+        unsafe { (at as *mut u8).write_volatile(1) };
+        assert_eq!(working_set_protection(at), Some(PAGE_READWRITE));
+        check(at, true);
+        for protection in [PAGE_READONLY, PAGE_READWRITE | PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE] {
+            let mut old = 0;
+            // SAFETY: changes our committed page and takes a valid old-protection pointer.
+            assert_ne!(unsafe { VirtualProtect(pages, KERNEL_PAGE, protection, &mut old) }, 0);
+            check(at, protection == PAGE_READWRITE);
+        }
+        // SAFETY: releases our reservation.
+        assert_ne!(unsafe { VirtualFree(pages, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn page_query_matches_region_for_mapped_pages() {
+        // SAFETY: create one pagefile-backed section.
+        let section = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, KERNEL_PAGE as u32, std::ptr::null(),
+            )
+        };
+        assert!(!section.is_null());
+        for access in [FILE_MAP_WRITE, FILE_MAP_READ, FILE_MAP_COPY] {
+            // SAFETY: map our section with the specified access.
+            let view = unsafe { MapViewOfFile(section, access, 0, 0, KERNEL_PAGE) };
+            assert!(!view.Value.is_null());
+            let at = view.Value as usize;
+            // SAFETY: all three access modes allow reads from our view.
+            unsafe { view.Value.cast::<u8>().read_volatile() };
+            if access != FILE_MAP_COPY {
+                let protection = if access == FILE_MAP_WRITE { PAGE_READWRITE } else { PAGE_READONLY };
+                assert_eq!(working_set_protection(at), Some(protection));
+            }
+            check(at, access == FILE_MAP_WRITE);
+            if access == FILE_MAP_COPY {
+                // SAFETY: the copy-on-write view allows writes.
+                unsafe { view.Value.cast::<u8>().write_volatile(1) };
+                assert_eq!(writable_with(at, true), writable_with(at, false));
+            }
+            // SAFETY: unmap our view.
+            assert_ne!(unsafe { UnmapViewOfFile(view) }, 0);
+        }
+        // SAFETY: close our section handle.
+        assert_ne!(unsafe { CloseHandle(section) }, 0);
+    }
 }
 
 #[cfg(test)]

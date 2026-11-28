@@ -347,55 +347,7 @@ pub(super) fn seen(p: &wire::HeapProps) -> Seen {
     }
 }
 
-/// 8-bit RGB of a presented texture's rows (and the greatest channel value
-/// of the format, for the signal-to-noise ratio). `None` for formats not
-/// shown.
-pub(super) fn rgb(
-    width: u32,
-    height: u32,
-    pitch: u32,
-    format: i32,
-    rows: &[u8],
-) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity((width * height * 3) as usize);
-    let half = |b: &[u8]| {
-        let h = u16::from_le_bytes([b[0], b[1]]);
-        let (s, e, m) = (h >> 15, (h >> 10) & 31, f32::from(h & 1023));
-        let v = match e {
-            0 => m * 2f32.powi(-24),
-            31 => 65536.0,
-            e => (1.0 + m / 1024.0) * 2f32.powi(i32::from(e) - 15),
-        };
-        if s == 1 {
-            0
-        } else {
-            (v.min(1.0) * 255.0) as u8
-        }
-    };
-    for y in 0..height as usize {
-        let row = rows.get(y * pitch as usize..)?;
-        for x in 0..width as usize {
-            match format {
-                27..=32 => out.extend_from_slice(row.get(x * 4..x * 4 + 3)?),
-                87 | 88 | 90..=93 => {
-                    let p = row.get(x * 4..x * 4 + 3)?;
-                    out.extend([p[2], p[1], p[0]]);
-                }
-                23..=25 => {
-                    let p = row.get(x * 4..x * 4 + 4)?;
-                    let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
-                    out.extend([(v >> 2) as u8, (v >> 12) as u8, (v >> 22) as u8]);
-                }
-                9..=14 => {
-                    let p = row.get(x * 8..x * 8 + 6)?;
-                    out.extend([half(p), half(&p[2..]), half(&p[4..])]);
-                }
-                _ => return None,
-            }
-        }
-    }
-    Some(out)
-}
+pub(super) use crate::capture_image::rgb;
 
 /// Peak signal-to-noise ratio of two pictures of 8-bit channels, in dB
 /// (infinite if equal).

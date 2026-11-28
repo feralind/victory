@@ -5,39 +5,18 @@
 /// The system's processor sets of group 0: each one's id, its efficiency
 /// class (higher is faster) and its core (which two of them may share).
 fn cpu_sets() -> Vec<(u32, u8, u8)> {
-    use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut bytes = 0u32;
-    // SAFETY: a size query, then the call into a buffer of that size.
-    unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut bytes, GetCurrentProcess(), 0) };
-    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
-    // SAFETY: as above; the buffer holds `bytes` bytes, aligned for the records.
-    let ok = unsafe { GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), bytes, &mut bytes, GetCurrentProcess(), 0) };
-    let mut sets = Vec::new();
-    let mut at = 0usize;
-    while ok != 0 && at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
-        // SAFETY: a record inside the buffer; each says its own size.
-        let info = unsafe { &*(buffer.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_CPU_SET_INFORMATION>()) };
-        if info.Size == 0 {
-            break;
-        }
-        // SAFETY: the record's type is CpuSet (the only one there is).
-        let set = unsafe { &info.Anonymous.CpuSet };
-        if set.Group == 0 {
-            sets.push((set.Id, set.EfficiencyClass, set.CoreIndex));
-        }
-        at += info.Size as usize;
-    }
-    sets
+    victory_core::scheduling::cpu_sets().unwrap_or_default().into_iter()
+        .filter(|set| set.group == 0)
+        .map(|set| (set.id, set.efficiency_class, set.core))
+        .collect()
 }
 
 /// The bytes of the last-level cache each processor set of group 0 shares,
 /// by set id (none known: empty).
 fn l3_of_sets() -> Vec<(u32, u32)> {
     use windows_sys::Win32::System::SystemInformation::{
-        GetLogicalProcessorInformationEx, GetSystemCpuSetInformation, RelationCache, SYSTEM_CPU_SET_INFORMATION,
+        GetLogicalProcessorInformationEx, RelationCache,
     };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut bytes = 0u32;
     // SAFETY: a size query, then the call into a buffer of that size.
     unsafe { GetLogicalProcessorInformationEx(RelationCache, std::ptr::null_mut(), &mut bytes) };
@@ -46,28 +25,10 @@ fn l3_of_sets() -> Vec<(u32, u32)> {
     let ok = unsafe { GetLogicalProcessorInformationEx(RelationCache, buffer.as_mut_ptr().cast(), &mut bytes) };
     let by_processor = if ok != 0 { largest_caches(&buffer[..(bytes as usize).min(buffer.len())]) } else { [0; 64] };
     // Processor indices to set ids.
-    let mut bytes = 0u32;
-    // SAFETY: as for `cpu_sets`.
-    unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut bytes, GetCurrentProcess(), 0) };
-    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
-    // SAFETY: as above.
-    let ok = unsafe { GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), bytes, &mut bytes, GetCurrentProcess(), 0) };
-    let mut sizes = Vec::new();
-    let mut at = 0usize;
-    while ok != 0 && at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
-        // SAFETY: a record inside the buffer; each says its own size.
-        let info = unsafe { &*(buffer.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_CPU_SET_INFORMATION>()) };
-        if info.Size == 0 {
-            break;
-        }
-        // SAFETY: the record's type is CpuSet (the only one there is).
-        let set = unsafe { &info.Anonymous.CpuSet };
-        if set.Group == 0 && let Some(&size) = by_processor.get(set.LogicalProcessorIndex as usize) {
-            sizes.push((set.Id, size));
-        }
-        at += info.Size as usize;
-    }
-    sizes
+    victory_core::scheduling::cpu_sets().unwrap_or_default().into_iter()
+        .filter(|set| set.group == 0)
+        .filter_map(|set| by_processor.get(set.logical_processor as usize).map(|&size| (set.id, size)))
+        .collect()
 }
 
 /// The largest cache of each logical processor of group 0, by its index, of
@@ -194,7 +155,7 @@ static ASKED: std::sync::Mutex<Vec<(usize, bool)>> = std::sync::Mutex::new(Vec::
 /// ([`lane_core`], which may have changed).
 pub(crate) fn settle() {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessDefaultCpuSets, SetThreadSelectedCpuSets};
-    if stage() == 0 {
+    if stage() == 0 || victory_core::scheduling::hybrid_active() {
         return;
     }
     let sets = cpu_sets();
@@ -248,6 +209,15 @@ pub(crate) fn keep_on_fast_cores(what: &str) {
     ask(what, 1);
 }
 
+/// Opt-in HighQoS and P-core placement for submit and relay. Otherwise
+/// CPU placement follows the existing fast-core policy.
+pub(crate) fn keep_latency_sensitive_on_fast_cores(what: &str) {
+    victory_core::scheduling::latency_sensitive();
+    if !victory_core::scheduling::hybrid_active() {
+        keep_on_fast_cores(what);
+    }
+}
+
 /// [`keep_on_fast_cores`] for one of the threads a submission's preparing or
 /// a landing shares its work with.
 pub(crate) fn keep_helper_on_fast_cores(what: &str) {
@@ -265,6 +235,10 @@ fn ask(what: &str, from: u32) {
         GetCurrentThreadId, OpenThread, THREAD_SET_LIMITED_INFORMATION,
     };
     if stage() < from {
+        return;
+    }
+    if victory_core::scheduling::hybrid_active() {
+        victory_core::scheduling::performance_worker();
         return;
     }
     static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();

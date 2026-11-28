@@ -422,9 +422,8 @@ fn dump_unknown_pipeline(slot: usize, call: u32, desc: usize) {
     }
 }
 
-/// Device method 0x218: compute pipelines from the console compiler's
-/// pieces ([`pipeline::create_compute_fspx`]) with `VICTORY_FSPX_PIPELINES=1`,
-/// else refused as before.
+/// Device method 0x218, DeserializeComputePipelineStateX. Opt-in via
+/// `VICTORY_FSPX_PIPELINES=1`.
 extern "system" fn compute_fspx(this: This, desc: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
     if pipeline::fspx_pipelines() {
         pipeline::create_compute_fspx(this, desc.cast(), iid, out)
@@ -436,11 +435,9 @@ extern "system" fn compute_fspx(this: This, desc: *const u8, iid: *const Iid, ou
 /// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
 /// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
 /// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
+/// object `out` names. On failure it can try the ordinary creation path.
+/// The first calls log the description's words and what its first word
+/// points at. Slot 0x218 reaches this stub with FSPX pipelines disabled.
 /// shortcut: not implemented. Answering `S_OK` here without making the
 /// pipeline would hand the title whatever its stack held as an object.
 extern "system" fn unknown_pipeline<const SLOT: usize>(
@@ -482,7 +479,7 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
             calls,
             description = format_args!("{description:x?}"),
             first_points_at = format_args!("{first:x?}"),
-            "a pipeline creation method that is not implemented: the title goes without this pipeline"
+            "pipeline deserialization unavailable; returning E_NOTIMPL"
         );
     }
     E_NOTIMPL

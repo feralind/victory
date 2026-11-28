@@ -257,14 +257,27 @@ pub fn fingerprint() -> String {
     h.finalize().to_hex()[..16].to_owned()
 }
 
-/// The translations of earlier runs are in `dir` (the pipeline library is
-/// not used: what is made here is the driver's to keep).
+/// The translations of earlier runs are in `dir`.
 pub fn use_translations(dir: PathBuf) {
     crate::shader_cache::use_shader_cache(dir);
 }
 
-/// Makes the host pipelines of those of `which` (numbers in the file) and
-/// lets each go again: the driver's cache on disk keeps them. `each` is told
+/// VICTORY_WARM_LIBRARY=1 checkpoints the live-format library in offline
+/// warm workers. Default off (the worker warms the driver cache only).
+pub fn warm_library() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_WARM_LIBRARY"))
+}
+
+pub fn open_warm_library(dir: PathBuf) -> anyhow::Result<std::fs::File> {
+    super::library::open_warm(dir)
+}
+
+pub fn save_warm_library() -> anyhow::Result<()> {
+    super::library::save_warm()
+}
+
+/// Makes the host pipelines of those of `which` (numbers in the file). `each` is told
 /// the number before, and what came of it after: milliseconds and whether
 /// there is one.
 pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
@@ -289,10 +302,13 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         let Some(entry) = entries.get(n) else { continue };
         each(*n, None);
         let began = std::time::Instant::now();
+        let durable = warm_library();
+        let before = durable.then(super::library::warm_progress).flatten();
         let made = parse(entry, &mut read)
             .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
             .is_some();
-        each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+        let kept = !durable || before.is_some_and(|before| super::library::warm_progress().is_some_and(|after| before != after));
+        each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made && kept)));
     }
 }
 

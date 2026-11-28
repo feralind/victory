@@ -67,6 +67,11 @@ pub(super) fn folder() -> Option<PathBuf> {
     DIR.get().cloned()
 }
 
+/// Keep the ordered driver registrations and their host PSOs together.
+pub(super) fn host_folder(dir: &std::path::Path) -> PathBuf {
+    if super::sampler_order::on() { dir.join("sampler-order-v1") } else { dir.to_path_buf() }
+}
+
 /// Host pipelines created, loaded from the library, and title pipelines
 /// started at creation, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
@@ -448,7 +453,7 @@ fn library() -> Option<&'static Library> {
         .get_or_init(|| {
             let _opening = crate::timeline::span("pipeline: open the host pipeline library");
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
-            let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
+            let blob = DIR.get().map_or(Blob::None, |d| Blob::of(&host_folder(d)));
             let library = open(&device, blob);
             if library.is_none() {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
@@ -519,6 +524,9 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
 /// description holds.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
     let mut h = blake3::Hasher::new();
+    if super::sampler_order::on() {
+        h.update(b"sampler-order-v1");
+    }
     for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
@@ -674,6 +682,52 @@ pub(crate) fn pipeline(
     Ok(pso)
 }
 
+/// Open the live-format library for one offline worker. The lock is
+/// released by Windows even if a compiler crash takes down the process.
+pub(super) fn open_warm(dir: PathBuf) -> anyhow::Result<std::fs::File> {
+    use anyhow::Context;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let guard = std::fs::OpenOptions::new()
+        .write(true).create(true).truncate(false).share_mode(0)
+        .open(dir.join("host-pipelines.warm-lock"))
+        .context("open exclusive warm library writer lock")?;
+    use_pipeline_cache(dir.clone());
+    library().context("warm worker could not open a D3D12 pipeline library")?;
+    anyhow::ensure!(!host_folder(&dir).join(NEXT_FILE).exists(), "warm worker could not promote the previous checkpoint");
+    Ok(guard)
+}
+
+/// The offline worker compiles serially. Its successful attempts must
+/// either load the existing PSO or add it to the library.
+pub(super) fn warm_progress() -> Option<(u64, u64)> {
+    Some((LOADED.load(Ordering::Relaxed), library()?.added.load(Ordering::Relaxed)))
+}
+
+/// Publish a complete batch using the live reader's file format and
+/// leave the title's early/slow pipeline lists alone.
+pub(super) fn save_warm() -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    let dir = DIR.get().context("warm library directory")?;
+    let library = library().context("warm pipeline library")?;
+    let stored = library.added.load(Ordering::Relaxed);
+    let mut bytes = 0;
+    if stored != 0 {
+        // SAFETY: this worker has finished its PSO calls.
+        bytes = unsafe { library.library.GetSerializedSize() };
+        let dir = host_folder(dir);
+        std::fs::create_dir_all(&dir).context("create host pipeline cache directory")?;
+        let tmp = dir.join("host-pipelines.warm-tmp");
+        serialise(&library.library, &tmp, bytes)
+            .and_then(|()| replace_library(&dir, &tmp))
+            .context("checkpoint warm pipeline library")?;
+        library.added.store(0, Ordering::Relaxed);
+    }
+    tracing::info!(bytes, stored, loaded = LOADED.load(Ordering::Relaxed), "host pipeline library warm checkpoint");
+    Ok(())
+}
+
 /// Writes the library and the early list if pipelines were added since the
 /// last save and `SAVE_EVERY` has passed (or `now`).
 pub(crate) fn save(now: bool) {
@@ -688,11 +742,12 @@ pub(crate) fn save(now: bool) {
         *last = Some(std::time::Instant::now());
     }
     let _saving = crate::timeline::span("pipeline: save the library and early list");
-    if let Err(e) = std::fs::create_dir_all(dir) {
+    let host_dir = host_folder(dir);
+    if let Err(e) = std::fs::create_dir_all(&host_dir) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
     }
-    let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
+    let tmp = host_dir.join(LIBRARY_FILE).with_extension("tmp");
     // The bytes of the library written to `tmp`; 0 when no pipeline was
     // added: the library on disk is then what it was, and only the early
     // list is written (a title pipeline first drawn with wrote all 1,352 MB
@@ -725,10 +780,10 @@ pub(crate) fn save(now: bool) {
     // Through `used`: a process that asked for none yet (`victory shaders`)
     // must not write the earlier runs' list over with nothing.
     let used: Vec<String> = used().iter().flatten().cloned().collect();
-    let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
+    let library_written = if bytes > 0 { replace_library(&host_dir, &tmp) } else { Ok(()) };
     if bytes > 0 && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.
-        let in_place = !dir.join(NEXT_FILE).exists();
+        let in_place = !host_dir.join(NEXT_FILE).exists();
         if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
             REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
             REPLACED[0].fetch_add(1, Ordering::Relaxed);
@@ -751,6 +806,7 @@ pub(crate) fn save(now: bool) {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            new_static_samplers = super::sampler_order::new_count(),
             "host pipeline library saved"
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),

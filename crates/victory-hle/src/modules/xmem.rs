@@ -191,6 +191,9 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
+    if !at.is_null() {
+        victory_gpu::fill_trace_xmem_allocated(at as usize, size, asked, kind, flags);
+    }
     note_protection(asked, kind, flags, at as usize, size);
     at
 }
@@ -1065,6 +1068,7 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
         return;
     }
     for (at, bytes) in shown_at(pages, offset, len) {
+        victory_gpu::dstorage_write_completed();
         if stream_notice() {
             victory_gpu::kernel_will_write(at, bytes);
         } else {

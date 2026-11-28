@@ -982,7 +982,6 @@ fn tabled_out() -> bool {
 }
 
 /// What the queue of textures picked by index knows of a title slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Waiting {
     /// The frame from which the slot is due.
     due: u64,
@@ -1002,6 +1001,7 @@ struct Waiting {
     /// the fingerprint it had at the upload, how many looks found it
     /// unchanged, and the frame of the upload. A fingerprint of 0: none.
     checked: (u64, u64, u64, u8, u64),
+    snapshot: Option<std::sync::Arc<crate::texture::UploadSnapshot>>,
     /// When the slot first waited for this (`crate::host::now_ms`), for
     /// `crate::texlate`: kept over writes until it is brought up to date;
     /// and whether it waited for its memory meanwhile.
@@ -1095,7 +1095,7 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         let (since, waited, away) = self.kept(index);
-        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away });
+        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), snapshot: None, since, waited, away });
     }
 
     /// What a slot written again keeps of its wait.
@@ -1242,6 +1242,7 @@ impl TextureQueue {
         if let Some(w) = self.same(index, write) {
             (w.due, w.looks, w.mapped) = (due, 1, 0);
             w.checked = (at.0, at.1, print, looks, uploaded);
+            w.snapshot = None;
             if live {
                 self.live.insert(index);
             } else {
@@ -1267,7 +1268,7 @@ impl TextureQueue {
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
         let (since, waited, away) = self.kept(index);
-        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away });
+        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), snapshot: None, since, waited, away });
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -2111,12 +2112,34 @@ impl HostHeap {
         textures.recheck(index, write, due, at, print, looks, uploaded, live);
     }
 
+    /// Start a recheck from the bytes used by the upload. A newer write
+    /// keeps its own queue entry, as with an ordinary recheck.
+    pub(crate) fn texture_slot_snapshot(
+        &self, index: u32, write: u64, frame: u64, at: (u64, u64), live: bool,
+        snapshot: std::sync::Arc<crate::texture::UploadSnapshot>,
+    ) {
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        textures.recheck(index, write, frame + 1, at, 1, 0, frame, live);
+        if let Some(w) = textures.same(index, write) {
+            w.snapshot = Some(snapshot);
+        }
+    }
+
+    pub(crate) fn texture_slot_wait_for_snapshot(&self, index: u32, write: u64, frame: u64) {
+        let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = textures.same(index, write) {
+            w.due = frame + 1;
+        }
+    }
+
     /// See [`TextureQueue::checked`].
     pub(crate) fn texture_slot_checked(
         &self,
         index: u32,
-    ) -> Option<(u64, u64, u64, u8, u64, bool)> {
-        self.textures.lock().unwrap_or_else(|e| e.into_inner()).checked(index)
+    ) -> Option<((u64, u64, u64, u8, u64, bool), Option<std::sync::Arc<crate::texture::UploadSnapshot>>)> {
+        let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        let checked = textures.checked(index)?;
+        Some((checked, textures.slots.get(&index)?.snapshot.clone()))
     }
 
     /// Nothing to upload at title slot `index` now (its memory is not
@@ -3087,7 +3110,7 @@ impl HostHeap {
     }
 
     /// What slot `index` views.
-    fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
+    pub(crate) fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
@@ -3230,10 +3253,16 @@ impl HostHeap {
         };
         self.put(index);
         // A program that reads it as raw bytes reads its twin.
-        let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
+        // SAFETY: a live buffer that holds the range.
+        let offset = gpu - unsafe { buffer.GetGPUVirtualAddress() };
+        // D3D12 requires a raw (BUFFER_SRV_FLAG_RAW) view to start 16-byte aligned; a misaligned one can remove
+        // the device on Windows (SlaktarnVI issue #5, ~8 min in world). Such constants keep no raw twin.
+        // VICTORY_RAW_TWIN_ALIGN=0 restores the old behaviour (twin at any offset), to bisect gray output.
+        static ALIGN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let align = *ALIGN.get_or_init(|| std::env::var_os("VICTORY_RAW_TWIN_ALIGN").is_none_or(|v| v != "0"));
+        let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0 && (!align || offset % 16 == 0));
         if let Some(twin) = twin {
-            // SAFETY: a live buffer that holds the range.
-            let first = (gpu - unsafe { buffer.GetGPUVirtualAddress() }) / 4;
+            let first = offset / 4;
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
                 ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -4734,6 +4763,11 @@ fn make_twinned(
         }
         View::Unordered(resource, _counter, desc) => {
             let resource = *resource as crate::object::This;
+            if crate::bc_uav::on()
+                && let Some(comp) = crate::bc_uav::make_object_uav(device, resource, desc.as_ref(), at)
+            {
+                return Some(Some(comp));
+            }
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
@@ -4805,29 +4839,45 @@ fn make_twinned(
             Some(None)
         }
         View::Placed(unordered, resource, desc) => {
-            if let Some(view) = placed_texture(view) {
-                return make(&view, at);
-            }
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
             const BUFFER: u32 = 1;
+            if *unordered && resource[0] != BUFFER && crate::bc_uav::on() {
+                match crate::bc_uav::make_placed_uav(device, resource, desc, at) {
+                    crate::bc_uav::PlacedUavResult::Mirrored(comp) => return Some(Some(comp)),
+                    crate::bc_uav::PlacedUavResult::StillNull => return None,
+                    crate::bc_uav::PlacedUavResult::NotBc => {}
+                }
+            }
+            if let Some(view) = placed_texture(view) {
+                let kept = make_twinned(&view, at, twin);
+                if *unordered && kept.is_some() {
+                    static MIRRORED: AtomicU64 = AtomicU64::new(0);
+                    let times = MIRRORED.fetch_add(1, Relaxed) + 1;
+                    if times.is_power_of_two() {
+                        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                        tracing::info!(address = format_args!("{address:#x}"), times, "placed texture UAV mirrored");
+                    }
+                }
+                return kept;
+            }
             if resource[0] != BUFFER {
-                // shortcut: unordered access to a texture the title placed
-                // itself is not mirrored; give it a resource as shader
-                // views of such textures get when a dispatch writes one.
-                // Each texture is said once (the first 64), with how many times
-                // such a view was asked for so far: what shaders write through
-                // them is lost.
-                static SAID: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
-                static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let times = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-                if (said.len() < 64 && said.insert(at)) || times.is_power_of_two() {
-                    tracing::warn!(
-                        address = format_args!("{at:#x}"),
-                        times,
-                        "placed unordered texture view not mirrored (null: writes through it are lost): resource {resource:?}, view {:?}",
-                        &desc[..10]
-                    );
+                if *unordered {
+                    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                    static NULL: AtomicU64 = AtomicU64::new(0);
+                    static UNMIRRORED: AtomicU64 = AtomicU64::new(0);
+                    if address == 0 {
+                        let times = NULL.fetch_add(1, Relaxed) + 1;
+                        if times.is_power_of_two() {
+                            tracing::info!(times, ?resource, view = ?desc, "placed texture UAV has no address");
+                        }
+                    } else {
+                        let times = UNMIRRORED.fetch_add(1, Relaxed) + 1;
+                        if times.is_power_of_two() {
+                            tracing::warn!(address = format_args!("{address:#x}"), times, ?resource, view = ?desc,
+                                "placed texture UAV with a nonzero address could not be mirrored");
+                        }
+                    }
                 }
                 return None;
             }
@@ -5199,15 +5249,81 @@ fn same_placed_texture(a: &View, b: &View) -> bool {
     }
 }
 
-/// A shader view of a texture the title placed in memory itself, as a view
-/// of the resource made for that memory (on first use).
+/// A plain 2D UAV of a single-plane, single-sample texture with an explicit
+/// address and an exact, uncompressed format. Other shapes need separate
+/// handling, in particular integer aliases of block-compressed textures.
+fn placed_uav_address(resource: &[u32; 14], desc: &[u32; 16]) -> Option<u64> {
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let mips = resource[7] >> 16;
+    (address != 0
+        && resource[0] == 3 // resource Texture2D
+        && resource[7] as u16 == 1
+        && resource[9] == 1
+        && resource[12] & 0x6 == 0x4 // unordered access, no depth-stencil
+        && desc[1] == 4 // UAV Texture2D
+        && desc[0] == resource[8]
+        && desc[2] < mips
+        && desc[3] == 0
+        && crate::resource::element(desc[0]).is_some_and(|(_, block)| block == 1))
+        .then_some(address)
+}
+
+fn placed_uav_format(format: u32) -> bool {
+    static SUPPORTED: [std::sync::OnceLock<bool>; 192] = [const { std::sync::OnceLock::new() }; 192];
+    let Some(supported) = SUPPORTED.get(format as usize) else { return false };
+    let Some(host) = host() else { return false };
+    *supported.get_or_init(|| {
+        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+            Format: DXGI_FORMAT(format as i32),
+            ..Default::default()
+        };
+        // SAFETY: the feature query writes the supplied format support structure.
+        let reported = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&raw mut support).cast(),
+                size_of_val(&support) as u32,
+            )
+        };
+        reported.is_ok()
+            && support.Support1.contains(D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW)
+            && support.Support2.contains(D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)
+    })
+}
+
+/// A view of the backing for a texture the title placed at an address.
+/// `VICTORY_PLACED_UAV_LATE=1` (default off) also resolves supported texture
+/// UAVs through the same address/description lookup. Zero-address records
+/// stay null. A later descriptor write supplies a new record and lookup.
 pub(crate) fn placed_texture(view: &View) -> Option<View> {
     const BUFFER: u32 = 1;
-    let View::Placed(false, resource, desc) = view else {
+    let View::Placed(unordered, resource, desc) = view else {
         return None;
     };
     if resource[0] == BUFFER {
         return None;
+    }
+    if *unordered {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_UAV_LATE").is_some_and(|v| v == "1")) {
+            return None;
+        }
+        let address = placed_uav_address(resource, desc)?;
+        if !placed_uav_format(desc[0]) {
+            return None;
+        }
+        let texture = crate::resource::texture_at(address, resource)?;
+        crate::resource::want_level(texture, 0);
+        let copy = crate::resource::host_copy(texture)?;
+        // SAFETY: the copy owns a live host texture.
+        let own = unsafe { copy.texture.GetDesc() };
+        if own.Format.0 as u32 != desc[0]
+            || u32::from(own.MipLevels) <= desc[2]
+            || !own.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        {
+            return None;
+        }
+        return Some(View::Unordered(texture as usize, 0, desc[..10].try_into().ok()));
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     let texture = crate::resource::texture_at(address, resource)?;
@@ -5790,6 +5906,54 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         // The view from level 1 goes: the texture is viewed from level 3.
         spans.forget(2);
         assert_eq!(spans.first_viewed(0x1_0000), Some(3));
+    }
+
+    #[test]
+    fn placed_texture_uavs_require_a_real_address_and_compatible_format() {
+        let mut resource = [3, 0, 0, 0, 512, 0, 512, 0x8_0001, 83, 1, 0, 261, 0x30_0000, 0];
+        let mut desc = [83, 4, 5768, 0, 0, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(placed_uav_address(&resource, &desc), None);
+        desc[10] = 0x20000;
+        assert_eq!(placed_uav_address(&resource, &desc), None);
+        resource[8] = 42; // R32_UINT
+        resource[12] |= 0x4;
+        desc[0] = 42;
+        desc[2] = 0;
+        assert_eq!(placed_uav_address(&resource, &desc), Some(0x20000));
+        desc[10] = 0;
+        assert_eq!(placed_uav_address(&resource, &desc), None);
+    }
+
+    /// Run with VICTORY_PLACED_UAV_LATE=1 to exercise host view creation.
+    #[test]
+    fn placed_texture_uav_rewrite_shares_the_srv_backing() {
+        if std::env::var_os("VICTORY_PLACED_UAV_LATE").is_none_or(|v| v != "1") {
+            return;
+        }
+        let heap = HostHeap::new(false, 8).expect("a host device for the opt-in UAV test");
+        let resource = [3, 0, 0, 0, 16, 0, 16, 0x1_0001, 42, 1, 0, 0x105, 4, 0];
+        let mut slots = [0u64; 4];
+        let slot = slots.as_mut_ptr() as u64;
+        let mut uav = [0u32; 16];
+        (uav[0], uav[1]) = (42, 4);
+        super::super::create_placed_uav(std::ptr::null(), &resource, &uav, slot);
+        let zero = heap.mirror(1, slot, true).unwrap();
+        assert!(placed_texture(&zero).is_none());
+
+        (uav[10], uav[11]) = (0x4321_0000, 0xf);
+        super::super::create_placed_uav(std::ptr::null(), &resource, &uav, slot);
+        let live = heap.mirror(1, slot, true).unwrap();
+        let Some(View::Unordered(uav_resource, ..)) = placed_texture(&live) else {
+            panic!("the rewritten descriptor must resolve to a real UAV");
+        };
+        let mut srv = uav;
+        (srv[2], srv[5]) = (5768, 1);
+        let Some(View::Shader(srv_resource, _)) = placed_texture(&View::Placed(false, resource, srv)) else {
+            panic!("the SRV must resolve to the same resource");
+        };
+        assert_eq!(uav_resource, srv_resource);
+        let texture = crate::resource::host_resource(uav_resource as crate::object::This).unwrap();
+        assert_eq!(heap.kept_in(1).as_ref(), Some(texture));
     }
 
     /// Views of one placed texture are told from views of others by the

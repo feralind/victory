@@ -718,6 +718,7 @@ pub(crate) mod stream_log {
             let path = std::env::var_os("VICTORY_DSTORAGE_LOG")?;
             let file = std::fs::File::create(&path).ok()?;
             std::thread::spawn(|| {
+                victory_core::scheduling::background_worker();
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(1));
                     if let Some(costs) = super::super::xmem::map_costs() {
@@ -777,6 +778,7 @@ pub(crate) mod stream_log {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    victory_core::scheduling::latency_sensitive();
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
@@ -1610,6 +1612,9 @@ fn into_destination(
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
         let filled = fill(out).map(drop);
         drop(writing);
+        if filled.is_ok() {
+            victory_gpu::dstorage_write_completed();
+        }
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
         if super::xmem::stream_notice() {

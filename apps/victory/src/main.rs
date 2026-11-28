@@ -124,6 +124,7 @@ enum Command {
     /// (runs with `VICTORY_PIPELINE_BOOK=1` write them down), so that the
     /// driver's cache on disk has them before a run needs one: once per change
     /// of the translator or the driver. Goes on where it was stopped.
+    /// VICTORY_WARM_LIBRARY=1 also checkpoints the host pipeline library.
     #[cfg(windows)]
     Warm {
         /// Processes at once (default: two thirds of the logical cores).

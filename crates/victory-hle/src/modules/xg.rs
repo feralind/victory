@@ -401,8 +401,32 @@ extern "system" fn copy_into(
         .tile(tiled, a.mip, a.slice, linear, row as usize, depth as usize);
     if r.is_err() {
         tracing::warn!(?r, desc = ?c.desc, subresource, "copy into a texture failed");
+    } else {
+        #[cfg(windows)]
+        if victory_gpu::texture_completed_writes() {
+            let start = tiled.as_ptr() as usize;
+            let (offset, bytes) = written_span(a.layout, a.mip, a.slice);
+            victory_gpu::xg_write_completed(start + offset, bytes);
+        }
     }
     result(r)
+}
+
+/// An allocation span covering the completed subresource. Packed levels
+/// share a tile, and a 3D mip may span noncontiguous depth slabs.
+#[cfg(windows)]
+fn written_span(layout: &Layout, mip: u32, slice: u32) -> (usize, usize) {
+    if layout.desc.dimension == Dimension::Tex3d {
+        return (0, layout.size as usize);
+    }
+    let m = &layout.mips[mip as usize];
+    let bytes = if m.tail.is_some() {
+        layout.alignment
+    } else {
+        u64::from(m.pitch) * u64::from(m.rows) * u64::from(layout.desc.element_bytes)
+    };
+    let start = u64::from(slice) * layout.slice_size + m.offset;
+    (start as usize, bytes.min(layout.size - start) as usize)
 }
 
 /// `(linear, plane, subresource, sample, tiled base, row pitch, depth

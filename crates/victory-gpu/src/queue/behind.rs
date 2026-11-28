@@ -90,6 +90,10 @@ pub(super) trait Work: Send {
     fn mark_now() -> u64 {
         0
     }
+    /// Whether to mark an entry whose lists are still being translated.
+    fn mark_folded_early() -> bool {
+        true
+    }
     /// A mark taken when a wait goes or is taken along (on our thread): a
     /// round that begins after.
     fn mark_later() -> u64 {
@@ -192,7 +196,11 @@ impl<W: Work> Lane<W> {
     /// Adds to the end of the line, and has it looked at.
     pub(super) fn push(&self, queue: usize, what: impl IntoIterator<Item = W>) {
         let what: Vec<W> = what.into_iter().collect();
-        let mark = if what.iter().any(W::runs) { W::mark_now() } else { 0 };
+        let mark = if what.iter().any(W::runs) && (W::mark_folded_early() || !what.iter().any(W::folded)) {
+            W::mark_now()
+        } else {
+            0
+        };
         let mut state = self.lock();
         for what in what {
             Self::put(&mut state, queue, what, mark);
@@ -301,6 +309,9 @@ impl<W: Work> Lane<W> {
     fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
         let (number, queue, runs, mark) = (entry.number, entry.queue, usize::from(entry.what.runs()), entry.mark);
         let parts = entry.what.unfold();
+        // A translated list can materialize a heap that an earlier round
+        // could not see. Mark it now, after the translation finished.
+        let mark = if !W::mark_folded_early() && parts.iter().any(W::runs) { W::mark_now() } else { mark };
         state.runs -= runs;
         state.runs += parts.iter().filter(|p| p.runs()).count();
         for (i, what) in parts.into_iter().enumerate() {
@@ -511,18 +522,22 @@ impl Work for Job {
     }
 
     fn mark_now() -> u64 {
-        if crate::port_journal::on() { crate::descriptor::round_after_now() } else { 0 }
+        if crate::port_journal::heaps_on() { crate::descriptor::round_after_now() } else { 0 }
+    }
+
+    fn mark_folded_early() -> bool {
+        !crate::port_journal::desc_sync_at_submit()
     }
 
     fn mark_later() -> u64 {
         // (Asked for now: the round runs while the lane does what is before
         // the part behind the wait.)
-        if crate::port_journal::on() { crate::descriptor::round_after_now() } else { 0 }
+        Self::mark_now()
     }
 
     fn raises(&self) -> bool {
         // (Without the switch no mark is taken: the memory is not read.)
-        if !crate::port_journal::on() {
+        if !crate::port_journal::heaps_on() {
             return true;
         }
         match self {
@@ -771,7 +786,7 @@ fn started() -> bool {
             use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
             // SAFETY: this thread's own priority.
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-            crate::cores::keep_on_fast_cores("victory-submit");
+            crate::cores::keep_latency_sensitive_on_fast_cores("victory-submit");
             OURS.set(true);
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve()));
             if ended.is_err() {
@@ -927,7 +942,9 @@ pub(super) fn present(
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     LANE.wait_presents(frames_most());
-    STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    let waited = began.elapsed();
+    STATS[AT_PRESENT].fetch_add(waited.as_micros() as u64, Relaxed);
+    crate::live_diag::time(crate::live_diag::Cost::PresentJoin, waited);
 }
 
 /// For the frame-rate line.
@@ -965,6 +982,7 @@ mod tests {
         /// Stands until the fence has the value.
         Wait(usize, u64),
         Run(&'static str, Log),
+        Folded(&'static str, Log),
         /// Runs once the gate is open: a submission that takes long.
         Slow(&'static str, Log, Arc<(Mutex<bool>, Condvar)>),
         Signal(usize, u64, Log),
@@ -988,7 +1006,16 @@ mod tests {
             matches!(self, T::Present(..))
         }
         fn runs(&self) -> bool {
-            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..))
+            matches!(self, T::Run(..) | T::Folded(..) | T::Slow(..) | T::Group(..))
+        }
+        fn folded(&self) -> bool {
+            matches!(self, T::Folded(..))
+        }
+        fn unfold(self) -> Vec<Self> {
+            match self {
+                T::Folded(name, log) => vec![T::Run(name, log)],
+                job => vec![job],
+            }
         }
         fn take_along(&mut self, next: T) -> Result<bool, T> {
             let T::Group(names, _, signals) = self else {
@@ -1026,6 +1053,7 @@ mod tests {
                     log.lock().unwrap().push(format!("signal {value}"));
                     crate::fence::set(fence as This, value);
                 }
+                T::Folded(..) => unreachable!("the lane unfolds this job before running it"),
                 T::Group(names, log, signals) => {
                     log.lock().unwrap().push(names.join("+"));
                     for (fence, value) in signals {
@@ -1036,6 +1064,9 @@ mod tests {
         }
         fn mark_now() -> u64 {
             NOW.get()
+        }
+        fn mark_folded_early() -> bool {
+            MARK_FOLDED_EARLY.get()
         }
         fn mark_later() -> u64 {
             LATER.get()
@@ -1055,8 +1086,24 @@ mod tests {
         /// What [`Work::mark_now`] and [`Work::mark_later`] give in a test.
         static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         static LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        static MARK_FOLDED_EARLY: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
         /// The marks submissions were done with, by name.
         static MARKS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    #[test]
+    fn a_folded_submission_can_request_its_round_after_translation() {
+        for (early, expected) in [(true, 2), (false, 6)] {
+            let lane = Lane::new();
+            let log: Log = Default::default();
+            MARK_FOLDED_EARLY.set(early);
+            NOW.set(2);
+            lane.push(3, [T::Folded("translated", log)]);
+            NOW.set(6);
+            lane.step(u64::MAX);
+            lane.step(u64::MAX);
+            assert_eq!(MARKS.with(|m| std::mem::take(&mut *m.borrow_mut())), [("translated".into(), expected)]);
+        }
     }
 
     /// Renderer port #7: a submission is done with the mark taken when it

@@ -109,6 +109,7 @@ fn store() -> Option<&'static Store> {
             std::thread::Builder::new()
                 .name("texture store".into())
                 .spawn(move || {
+                    victory_core::scheduling::background_worker();
                     let Ok(mut index) =
                         std::fs::OpenOptions::new().create(true).append(true).open(to.join("index.txt"))
                     else {

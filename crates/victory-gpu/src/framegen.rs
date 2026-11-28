@@ -29,8 +29,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
-    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, ID3D12CommandQueue, ID3D12Device, ID3D12Resource,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
+    ID3D12CommandQueue, ID3D12Device, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4};
@@ -502,7 +504,7 @@ pub(crate) fn keep_before_ui(device: &ID3D12Device, list: &HostList, target: &ID
     let size = [desc.Width as u32, desc.Height];
     let mut kept = BEFORE_UI.lock().unwrap_or_else(|e| e.into_inner());
     if kept.as_ref().is_none_or(|k| k.size != size) {
-        let Some(texture) = hudless_texture(device, size) else { return };
+        let Some(texture) = hudless_texture(device, size, false) else { return };
         *kept = Some(BeforeUi { texture, size, used: false, pending: 0 });
     }
     let Some(k) = kept.as_mut() else { return };
@@ -557,39 +559,52 @@ fn ui_layer_on() -> bool {
 /// At the draw that lays the title's UI layer `layer` (premultiplied, the
 /// frame's size, in a shader-read state in `list`) over its frame: while
 /// frame generation runs, a copy of it for the proxy swap chain to lay over
-/// every frame it shows, and true: the draw is left out, the frame goes to
-/// the present without its UI. Interpolated, even with a HUD-less colour,
-/// the text shook. False (the title draws it) when frame generation does
-/// not run, or the layer is not of the frame's size and format.
-pub(crate) fn keep_ui_layer(device: &ID3D12Device, list: &HostList, layer: &ID3D12Resource, frame_size: [u32; 2]) -> bool {
+/// every frame it shows. `Some` means the draw is left out. Its value
+/// records whether scaling changed the command-list bindings.
+pub(crate) fn keep_ui_layer(
+    device: &ID3D12Device,
+    list: &HostList,
+    layer: &ID3D12Resource,
+    frame_size: [u32; 2],
+    scale: Option<f32>,
+) -> Option<bool> {
     use crate::host::transition;
     if !enabled() || !ui_layer_on() || !ARMED.load(Ordering::Acquire) {
-        return false;
+        return None;
     }
     // SAFETY: a live resource.
     let desc = unsafe { layer.GetDesc() };
     let size = [desc.Width as u32, desc.Height];
     if desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM || desc.SampleDesc.Count != 1 || size != frame_size {
-        return false;
+        return None;
     }
     let mut kept = UI_LAYER.lock().unwrap_or_else(|e| e.into_inner());
     if kept.as_ref().is_none_or(|k| k.size != size) {
-        let Some(texture) = hudless_texture(device, size) else { return false };
+        let texture = hudless_texture(device, size, crate::compose::ui_scale().is_some())?;
         *kept = Some(UiLayer { texture, size, used: false, pending: 0 });
     }
-    let Some(k) = kept.as_mut() else { return false };
+    let k = kept.as_mut()?;
+    let before = if k.used { UI_READ } else { D3D12_RESOURCE_STATE_COPY_DEST };
+    let scaled = scale.is_some_and(|scale| {
+        crate::compose::record_ui(list, layer, &k.texture, size, scale, Some(before))
+    });
     // SAFETY: an open list; both live and of one size and format.
     unsafe {
-        if k.used {
-            list.list.ResourceBarrier(&[transition(&k.texture, UI_READ, D3D12_RESOURCE_STATE_COPY_DEST)]);
-        }
-        list.list.CopyResource(&k.texture, layer);
-        list.list.ResourceBarrier(&[transition(&k.texture, D3D12_RESOURCE_STATE_COPY_DEST, UI_READ)]);
+        let written = if scaled {
+            D3D12_RESOURCE_STATE_RENDER_TARGET
+        } else {
+            if k.used {
+                list.list.ResourceBarrier(&[transition(&k.texture, UI_READ, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            }
+            list.list.CopyResource(&k.texture, layer);
+            D3D12_RESOURCE_STATE_COPY_DEST
+        };
+        list.list.ResourceBarrier(&[transition(&k.texture, written, UI_READ)]);
     }
     k.used = true;
     list.keep(&k.texture);
     k.pending = (k.pending + 1).min(2);
-    true
+    Some(scaled)
 }
 
 /// The state our UI layer copy is read in (by the proxy's composition).
@@ -781,6 +796,7 @@ pub(crate) struct Presentation {
     base_presents: u32,
     logged: bool,
     missing_camera_warning: camera::MissingCameraWarning,
+    pub(crate) live_camera: Option<[f32; 3]>,
     /// The HUD-less colour for this present and its size, if kept.
     hudless: Option<(ID3D12Resource, [u32; 2])>,
     /// The title's frame before its UI layer for this present
@@ -857,7 +873,7 @@ impl Presentation {
         PACED.store(waits, Ordering::Relaxed);
         Some((
             swap_chain,
-            Self { api, generator_provider: providers.generator, proxy, generator: None, key: None, armed: false, next_id: 0, continuous: 0, last_frame: 0, base_presents: 0, logged: false, missing_camera_warning: camera::MissingCameraWarning::default(), hudless: None, hudless_kept: false, before_ui: None, shown_count: 0, ui_registered: false },
+            Self { api, generator_provider: providers.generator, proxy, generator: None, key: None, armed: false, next_id: 0, continuous: 0, last_frame: 0, base_presents: 0, logged: false, missing_camera_warning: camera::MissingCameraWarning::default(), live_camera: None, hudless: None, hudless_kept: false, before_ui: None, shown_count: 0, ui_registered: false },
         ))
     }
 
@@ -924,7 +940,7 @@ impl Presentation {
         self.hudless_kept = false;
         let reuse = self.hudless.as_ref().is_some_and(|(_, s)| *s == size);
         if !reuse {
-            self.hudless = hudless_texture(device, size).map(|t| (t, size));
+            self.hudless = hudless_texture(device, size, false).map(|t| (t, size));
         }
         let Some((texture, _)) = &self.hudless else { return };
         let mut before = vec![transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)];
@@ -957,6 +973,7 @@ impl Presentation {
         display: [u32; 2],
         frame: u64,
     ) -> bool {
+        self.live_camera = None;
         if frame.is_multiple_of(300) {
             let take = |c: &AtomicU64| c.swap(0, Ordering::Relaxed);
             tracing::info!(
@@ -986,6 +1003,7 @@ impl Presentation {
             self.disable(chain);
             return false;
         };
+        self.live_camera = input.pose.map(|pose| pose.position);
         let pose = if ml_enabled() {
             if self.missing_camera_warning.observe(input.pose.is_some()) {
                 tracing::warn!(
@@ -1159,7 +1177,7 @@ impl Presentation {
 
 /// An RGBA8 texture of `size` on the card, in the copy-destination state,
 /// for the HUD-less colour; `None` (with a warning once) if not made.
-fn hudless_texture(device: &ID3D12Device, size: [u32; 2]) -> Option<ID3D12Resource> {
+fn hudless_texture(device: &ID3D12Device, size: [u32; 2], render_target: bool) -> Option<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Width: u64::from(size[0]),
@@ -1168,6 +1186,11 @@ fn hudless_texture(device: &ID3D12Device, size: [u32; 2]) -> Option<ID3D12Resour
         MipLevels: 1,
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: if render_target {
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+        } else {
+            Default::default()
+        },
         ..Default::default()
     };
     let mut texture: Option<ID3D12Resource> = None;

@@ -154,6 +154,7 @@ impl Shader {
         self.translated
             .get_or_init(|| {
                 let done = {
+                    let _live = crate::live_diag::timer(crate::live_diag::Cost::Shader);
                     let _translation = crate::timeline::span("pipeline: translate a shader");
                     translate(&self.container)
                 };
@@ -467,6 +468,12 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// This draw's pipeline is still pending at the time it is dropped.
+#[cfg(windows)]
+pub(crate) fn is_pending(this: This) -> bool {
+    !this.is_null() && pipeline(this).host.is_pending()
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
@@ -577,6 +584,7 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
     #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
+    #[cfg(windows)] require_host: bool,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
@@ -584,9 +592,19 @@ fn hand_out(
     #[cfg(windows)]
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
+    if require_host {
+        if !make::now(&host) {
+            tracing::info!(hash = %shaders[0].hash, "FSPX compute pipeline unavailable; returning E_NOTIMPL");
+            return object::E_NOTIMPL;
+        }
+        tracing::info!(hash = %shaders[0].hash, "FSPX compute host pipeline ready");
+    }
+    #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]
-    make::early(&host);
+    if !require_host {
+        make::early(&host);
+    }
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]
@@ -626,6 +644,8 @@ pub(crate) extern "system" fn create_graphics(
         shaders,
         #[cfg(windows)]
         None,
+        #[cfg(windows)]
+        false,
         iid,
         out,
     )
@@ -646,6 +666,8 @@ pub(crate) extern "system" fn create_compute(
         copy("compute", &desc.stage).into_iter().collect(),
         #[cfg(windows)]
         None,
+        #[cfg(windows)]
+        false,
         iid,
         out,
     )
@@ -667,6 +689,7 @@ pub(crate) extern "system" fn create_compute_x(
 }
 
 /// A piece of a description: where its bytes are and how many.
+#[derive(Clone, Copy)]
 #[repr(C)]
 pub(crate) struct Piece {
     at: *const u8,
@@ -686,37 +709,53 @@ pub(crate) struct FspxHead {
     program: Piece,
 }
 
-/// Device method 0x218 (`VICTORY_FSPX_PIPELINES=1`; off by default): the
-/// pieces put together again as the FidelityFX shaders come (one `ACCC`
-/// part), then made as any compute pipeline. Off, they are refused as
-/// before and the title goes without them. Off by default because with
-/// them made the title takes other compute shaders of its own (of 959 in
-/// the first run only 36 were among the 1,257 it uses without them), 752
-/// of which do not translate yet (a lane mask read as data, addresses of
-/// two computed terms): their passes were dropped and the screen was black
-/// (2026-11-26).
+/// DeserializeComputePipelineStateX (`VICTORY_FSPX_PIPELINES=1`, off by
+/// default). Return failure if the host pipeline cannot be made, so the
+/// caller can create its fallback via 0x1f0. Success selects a different
+/// shader in some callers, so this remains opt-in.
 pub(crate) extern "system" fn create_compute_fspx(
-    this: This,
+    _: This,
     desc: *const FspxHead,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: the title supplies the output pointer.
+        unsafe { *out = std::ptr::null() };
+    }
     // SAFETY: the title passes a description (null is tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
+    if !object::is(iid, &PIPELINE_IIDS) {
+        return object::E_NOINTERFACE;
+    }
+    let Some(container) = fspx_container(desc) else {
+        return E_INVALIDARG;
+    };
+    #[cfg(windows)]
+    return hand_out(vec![shader("compute", &container)], None, true, iid, out);
+    #[cfg(not(windows))]
+    {
+        let _ = container;
+        object::E_NOTIMPL
+    }
+}
+
+fn fspx_container(desc: &FspxHead) -> Option<Vec<u8>> {
+    if desc.registers.len != 0x1c || desc.pipeline.len != 0x14 || !desc.code.len.is_multiple_of(4) {
+        return None;
+    }
     let piece = |p: &Piece| -> Option<&[u8]> {
         // SAFETY: the title passes `len` bytes at each piece's address.
         (!p.at.is_null() && p.len > 0 && p.len < 1 << 20).then(|| unsafe { std::slice::from_raw_parts(p.at, p.len) })
     };
-    let (Some(registers), Some(pipeline), Some(code), Some(program)) =
-        (piece(&desc.registers), piece(&desc.pipeline), piece(&desc.code), piece(&desc.program))
-    else {
-        return E_INVALIDARG;
-    };
-    let container = victory_shader::native::fspx_container(registers, pipeline, code, program);
-    let head = ComputeHead { root: desc.root, stage: Bytecode { code: container.as_ptr(), size: container.len() } };
-    create_compute(this, &head, iid, out)
+    Some(victory_shader::native::fspx_container(
+        piece(&desc.registers)?,
+        piece(&desc.pipeline)?,
+        piece(&desc.code)?,
+        piece(&desc.program)?,
+    ))
 }
 
 /// Whether device method 0x218 makes its pipelines ([`create_compute_fspx`]).
@@ -769,6 +808,12 @@ pub(crate) extern "system" fn create_stream(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    // VICTORY_UNALIGNED_STREAM=1 permits unaligned shader subobjects. Default off.
+    static UNALIGNED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    create_stream_with_alignment(desc, iid, out, *UNALIGNED.get_or_init(|| crate::switch::on("VICTORY_UNALIGNED_STREAM")))
+}
+
+fn create_stream_with_alignment(desc: *const StreamDesc, iid: *const Iid, out: *mut This, unaligned: bool) -> HRESULT {
     // SAFETY: the title passes a description (null is tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -791,10 +836,17 @@ pub(crate) extern "system" fn create_stream(
             );
             break;
         };
+        if size > desc.size - at {
+            return E_INVALIDARG;
+        }
         if let Some(stage) = stage {
-            // SAFETY: a shader subobject has its bytecode at +8.
-            let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
-            shaders.extend(copy(stage, code));
+            // SAFETY: the complete shader subobject lies in the checked span.
+            let code = unsafe { desc.stream.add(at + 8).cast::<Bytecode>() };
+            if !unaligned && !code.is_aligned() {
+                return E_INVALIDARG;
+            }
+            // SAFETY: the stream contains the complete bytecode descriptor.
+            shaders.extend(copy(stage, &unsafe { code.read_unaligned() }));
         }
         #[cfg(windows)]
         // SAFETY: a whole subobject of this kind lies at `at`.
@@ -807,6 +859,8 @@ pub(crate) extern "system" fn create_stream(
         shaders,
         #[cfg(windows)]
         Some(Box::new(graphics)),
+        #[cfg(windows)]
+        false,
         iid,
         out,
     )
@@ -837,6 +891,8 @@ pub mod known;
 mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(windows)]
+pub(crate) mod sampler_order;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
@@ -880,6 +936,25 @@ mod tests {
 
     use super::*;
     use crate::object::{S_OK, slot};
+
+    #[test]
+    fn unaligned_stream_switch_preserves_shader_bytes() {
+        let vs = [7u8; 3];
+        let mut backing = [0u64; 4];
+        // SAFETY: the 24-byte subobject starts one byte into the backing array.
+        let stream = unsafe { std::slice::from_raw_parts_mut(backing.as_mut_ptr().cast::<u8>().add(1), 24) };
+        stream[..4].copy_from_slice(&1u32.to_le_bytes());
+        stream[8..16].copy_from_slice(&(vs.as_ptr() as u64).to_le_bytes());
+        stream[16..24].copy_from_slice(&(vs.len() as u64).to_le_bytes());
+        let mut desc = StreamDesc { size: stream.len(), stream: stream.as_ptr() };
+        let mut p = std::ptr::null();
+        assert_eq!(create_stream_with_alignment(&desc, &PIPELINE_IIDS[0], &mut p, false), E_INVALIDARG);
+        assert_eq!(create_stream_with_alignment(&desc, &PIPELINE_IIDS[0], &mut p, true), S_OK);
+        assert_eq!(shaders(p), [("vertex", vs.to_vec())]);
+        release(p);
+        desc.size -= 1;
+        assert_eq!(create_stream_with_alignment(&desc, &PIPELINE_IIDS[0], &mut p, true), E_INVALIDARG);
+    }
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
         pipeline(p)
@@ -931,8 +1006,7 @@ mod tests {
         assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
     }
 
-    /// Method 0x218's four pieces make a compute pipeline whose shader is
-    /// the `FSPX` container they came from, its program read as any.
+    /// Method 0x218's shader is read from the four FSPX pieces.
     #[test]
     fn fspx_pieces_make_a_compute_pipeline() {
         let mut registers = [0u8; 0x1c];
@@ -957,18 +1031,27 @@ mod tests {
             code: piece(&code),
             program: piece(&program),
         };
-        let mut p = std::ptr::null();
-        assert_eq!(create_compute_fspx(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
-        let kept = shaders(p);
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].0, "compute");
-        let expected = victory_shader::native::fspx_container(&registers, &pipeline_meta, &code, &program);
-        assert_eq!(kept[0].1, expected);
-        let c = victory_shader::Container::parse(&kept[0].1).unwrap();
+        let container = fspx_container(&desc).unwrap();
+        let c = victory_shader::Container::parse(&container).unwrap();
         let programs = victory_shader::native_programs(c.part(victory_shader::FourCC::ACCC).unwrap().data).unwrap();
         assert_eq!(programs[0].code, code);
+        #[cfg(windows)]
+        if crate::switch::on("VICTORY_D3D12_WARP") || crate::host::host().is_some() {
+            let mut p = std::ptr::null();
+            assert_eq!(create_compute_fspx(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p), S_OK);
+            assert_eq!(shaders(p), [("compute", container)]);
+            assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
+
+            // The description is well-formed but the program isn't. The
+            // title must be able to fall back to its normal compute path.
+            let bad_program = [0u8; 32];
+            let bad = FspxHead { program: piece(&bad_program), ..desc };
+            let mut p = std::ptr::dangling();
+            assert_eq!(create_compute_fspx(std::ptr::null(), &bad, &PIPELINE_IIDS[0], &mut p), object::E_NOTIMPL);
+            assert!(p.is_null());
+        }
         // A piece missing: refused, nothing made.
-        let mut q = std::ptr::null();
+        let mut q = std::ptr::dangling();
         let desc = FspxHead { code: Piece { at: std::ptr::null(), len: 0 }, ..desc };
         assert_eq!(create_compute_fspx(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut q), E_INVALIDARG);
         assert!(q.is_null());

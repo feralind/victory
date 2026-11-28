@@ -19,6 +19,8 @@
 #[cfg(windows)]
 mod ambient;
 #[cfg(windows)]
+mod bc_uav;
+#[cfg(windows)]
 mod lightprobe;
 #[cfg(windows)]
 mod texlate;
@@ -26,6 +28,8 @@ mod texlate;
 mod texstore;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
+#[cfg(windows)]
+mod capture_image;
 #[cfg(windows)]
 mod compose;
 pub mod console;
@@ -50,6 +54,10 @@ mod book;
 mod framegen;
 #[cfg(windows)]
 mod host;
+#[cfg(windows)]
+mod live_diag;
+#[cfg(windows)]
+mod mark;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
@@ -129,9 +137,13 @@ mod upload;
 mod watch;
 #[cfg(windows)]
 mod texback;
+#[cfg(windows)]
+mod vram_budget;
 
 #[cfg(windows)]
-pub use host::on_failure;
+pub use host::{borderless_fullscreen, borderless_monitor_rect, on_failure};
+#[cfg(windows)]
+pub use host::fill_trace::xmem_allocated as fill_trace_xmem_allocated;
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
@@ -152,6 +164,8 @@ pub fn frames_begun() -> u64 {
 }
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_quiesce, title_memory_section, title_memory_section_gone, title_memory_view};
+#[cfg(windows)]
+pub use texture::{completed_writes as texture_completed_writes, dstorage_write_completed, xg_write_completed};
 #[cfg(windows)]
 pub use watch::{
     view_watch, kernel_writing, title_memory_allocated, title_memory_freed, title_memory_unguarded, title_placeholder_released, title_placeholder_reserved, title_memory_reading, title_memory_remapped,

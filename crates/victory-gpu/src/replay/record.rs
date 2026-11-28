@@ -368,6 +368,11 @@ pub(super) fn recorder() -> Option<&'static Recorder> {
     RECORDER.get()
 }
 
+/// Destination for a hotkey dump of recent frame diagnostics.
+pub(crate) fn mark_history_folder() -> Option<PathBuf> {
+    recorder().map(|r| r.settings.folder.clone())
+}
+
 /// Whether the recorder is on.
 pub fn on() -> bool {
     RECORDER.get().is_some()

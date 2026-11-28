@@ -62,6 +62,10 @@ pub(super) struct Placed {
 }
 
 impl Placed {
+    pub(super) fn upload_source(&self) -> bool {
+        self.from.is_some()
+    }
+
     /// Whether flights that write `written` are waited for.
     pub(super) fn waits(&self, written: &[(usize, usize)]) -> Waits {
         let source = touches(written, self.src, self.src + self.len);
@@ -114,7 +118,7 @@ pub(super) enum Waits {
 /// reader ahead of the copy wants what was there before it, and the steps are
 /// done in this order: `VICTORY_PLACED_READERS=0` counts those as well, as
 /// before.)
-pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> bool {
+pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> Option<(usize, usize)> {
     static ALL: OnceLock<bool> = OnceLock::new();
     let all = *ALL.get_or_init(|| std::env::var_os("VICTORY_PLACED_READERS").is_some_and(|v| v == "0"));
     let mut ranges: Vec<(usize, usize)> = Vec::new();
@@ -127,33 +131,37 @@ pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> bool {
             join_ranges(&mut ranges, placed);
         }
     }
-    runs.iter().any(|list| {
-        list.deferred().copies.iter().any(|step| {
+    runs.iter().find_map(|list| {
+        list.deferred().copies.iter().find_map(|step| {
             // What reads, by kind ([`READERS`]).
-            let (read, kind) = match step {
+            let (at, len, kind) = match step {
                 Step::Placed(p) => {
-                    let read = p.from.is_some() && touches(&ranges, p.src, p.src + p.len);
+                    let len = if p.from.is_some() && touches(&ranges, p.src, p.src + p.len) { p.len } else { 0 };
                     if !all && waits(p) {
                         join_ranges(&mut ranges, [(p.dst, p.dst + p.len)]);
                     }
-                    (read, 0)
+                    return (len != 0).then(|| {
+                        #[cfg(feature = "diagnostics")]
+                        READERS[0].fetch_add(1, Ordering::Relaxed);
+                        (p.src, len)
+                    });
                 }
-                _ if ranges.is_empty() => (false, 0),
-                &Step::Copy(_, src, len) => (touches(&ranges, src, src + len), 1),
-                &Step::Fill(_, src, len, _) => (touches(&ranges, src, src + len), 2),
+                _ if ranges.is_empty() => return None,
+                &Step::Copy(_, src, len) => (src, len, 1),
+                &Step::Fill(_, src, len, _) => (src, len, 2),
                 Step::Texture(staging) => {
                     let (at, len) = staging.memory();
-                    (touches(&ranges, at, at + len), 3)
+                    (at, len, 3)
                 }
-                Step::Host(_, (from, to)) => (touches(&ranges, *from, *to), 4),
-                _ => (false, 0),
+                &Step::Host(_, (from, to)) => (from, to.saturating_sub(from), 4),
+                _ => return None,
             };
-            #[cfg(feature = "diagnostics")]
-            if read {
+            touches(&ranges, at, at + len).then(|| {
+                #[cfg(feature = "diagnostics")]
                 READERS[kind].fetch_add(1, Ordering::Relaxed);
-            }
-            let _ = kind;
-            read
+                let _ = kind;
+                (at, len)
+            })
         })
     })
 }
@@ -245,7 +253,7 @@ impl HostList {
         let own = shaders_own(src, len);
         let scratch = match &own {
             Some(_) => None,
-            None if len <= MOST => match self.scratch_at(len as u64) {
+            None if len <= MOST => match self.scratch_at(len as u64, false) {
                 Some(scratch) => Some(scratch),
                 None => return false,
             },
@@ -284,7 +292,10 @@ impl HostList {
         unsafe { wait_for_all(host, &self.list) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
-        to.gpu_writes(self, dst as u64, len as u64);
+        if super::fill_trace::on() {
+            self.fill_trace_note(dst, len, "ordered-copy", src);
+        }
+        to.ordered_copy_writes(self, dst as u64, len as u64);
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Placed(Placed {
             dst,
@@ -391,7 +402,7 @@ impl View {
         match step {
             Step::Placed(p) => View::Put { dst: p.dst, len: p.len, from: p.from },
             &Step::Copy(dst, _, len) => View::Writes { at: dst, len },
-            &Step::GpuWrite(_, at, len) => View::Writes { at, len },
+            &Step::GpuWrite(_, at, len, _) => View::Writes { at, len },
             Step::Run(_) => View::Run,
             &Step::Fill(_, src, len, _) => View::Fill { src, len },
             _ => View::Other,

@@ -106,7 +106,8 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     // (`VICTORY_RESIDENCY=1`: less on its way with 32 GiB of RAM or less,
     // none while commit is short.)
     let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
-    if !crate::residency::allow_staging_growth(false)
+    if crate::vram_budget::pressured()
+        || !crate::residency::allow_staging_growth(false)
         || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
         || copy.state.load(Relaxed) != 0
@@ -214,6 +215,7 @@ impl Worker {
     }
 
     fn work(self) {
+        victory_core::scheduling::background_worker();
         let mut value = 0;
         loop {
             let mut jobs = Vec::new();
@@ -231,10 +233,11 @@ impl Worker {
                 }
             }
             value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
+            let copied = self.copy(&jobs, value);
+            if let Err(e) = &copied {
                 tracing::warn!(error = %e, "uploads ahead did not run");
             }
-            finish(jobs);
+            finish(jobs, copied.is_ok());
         }
     }
 
@@ -287,11 +290,15 @@ impl Job {
 }
 
 /// The jobs' copies have run.
-fn finish(jobs: Vec<Arc<Job>>) {
+fn finish(jobs: Vec<Arc<Job>>, copied: bool) {
     for job in &jobs {
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
-        job.staging.note_held();
+        if !copied && let Some(snapshot) = &job.staging.snapshot {
+            let _ = snapshot.set(None);
+        } else {
+            job.staging.note_held();
+        }
         job.copy.ahead.store(DONE, Relaxed);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }

@@ -88,11 +88,19 @@ pub(crate) extern "system" fn completed(this: This) -> u64 {
 /// The title's `GetCompletedValue`.
 extern "system" fn completed_called(this: This) -> u64 {
     let value = completed(this);
+    #[cfg(windows)]
+    if crate::host::fill_trace::on() {
+        crate::host::fill_trace::fence("poll", this as usize, value);
+    }
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::polled(this as usize, value);
     value
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
+    #[cfg(windows)]
+    if crate::host::fill_trace::on() {
+        crate::host::fill_trace::fence("wait", this as usize, value);
+    }
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if fence.value.load(Ordering::Acquire) >= value {
@@ -162,6 +170,10 @@ pub(crate) fn set(this: This, value: u64) {
     crate::timeline::told("a fence set", this as usize, value);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
+    #[cfg(windows)]
+    if crate::host::fill_trace::on() {
+        crate::host::fill_trace::fence("publish", this as usize, value);
+    }
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
         if reached {
@@ -179,6 +191,10 @@ pub(crate) fn set(this: This, value: u64) {
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
+    #[cfg(windows)]
+    if crate::host::fill_trace::on() {
+        crate::host::fill_trace::cpu_publication(this as usize, value);
+    }
     set(this, value);
     // A queue may have waited for it: what it held runs now.
     #[cfg(windows)]

@@ -3252,6 +3252,15 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.declare_gpu_write(list, address, len, false);
+    }
+
+    pub(crate) fn ordered_copy_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        let track = len <= crate::host::fill_stage::MAX_FILL as u64 && crate::host::fill_stage::on();
+        self.declare_gpu_write(list, address, len, track);
+    }
+
+    fn declare_gpu_write(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ordered_copy: bool) {
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -3262,7 +3271,7 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
-        list.defer_gpu_write(self, address as usize, len as usize);
+        list.defer_gpu_write(self, address as usize, len as usize, ordered_copy);
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
@@ -4009,8 +4018,12 @@ impl Shadow {
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
     /// nothing, and knows it without asking anything
-    /// (`crate::watch::nothing_new`). `false` if it would have to ask.
+    /// (`crate::watch::ReadJournal`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+        self.nothing_new_in(&mut crate::watch::ReadJournal::default(), address, len)
+    }
+
+    pub(crate) fn nothing_new_in(&self, journal: &mut crate::watch::ReadJournal, address: usize, len: usize) -> bool {
         if self.place.is_some() {
             return true;
         }
@@ -4023,11 +4036,12 @@ impl Shadow {
             return false;
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+        if journal.lock_shadow(&self.pending).iter().any(|&(a, e)| a < to && e > from) {
             return false;
         }
-        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        let copied = journal.lock_shadow(&self.copied);
+        let ranged = Self::ranged_in(&journal.lock_shadow(&self.ranged), from, to);
+        let same = journal.nothing_new(from, to, start / PAGE, &copied, ranged);
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -4041,6 +4055,10 @@ impl Shadow {
     /// taken whole (0: none is known). The caller holds `copied`'s lock.
     fn ranged(&self, from: usize, to: usize) -> u64 {
         let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+        Self::ranged_in(&ranged, from, to)
+    }
+
+    fn ranged_in(ranged: &[(usize, usize, u64); 2], from: usize, to: usize) -> u64 {
         ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
     }
 

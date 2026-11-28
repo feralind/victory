@@ -269,7 +269,22 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
     // process if their per-thread state was touched first (the current
     // thread's id, which our logging asks for when title code calls us).
     // That state is put back as the thread started.
-    let saved = (reason == DLL_THREAD_ATTACH && started_by_rust()).then(OwnTls::save);
+    let saved = if reason == DLL_THREAD_ATTACH {
+        use windows_sys::Win32::System::Threading::GetCurrentThread;
+        // SAFETY: the calling thread's pseudo handle.
+        let thread = unsafe { GetCurrentThread() };
+        let start = thread_start(thread);
+        if victory_core::scheduling::title_thread_policy_active()
+            && start.is_some_and(|start| notify.iter().any(|(image, _)| {
+                start.wrapping_sub(image.base()) < image.info().size_of_image as usize
+            }))
+        {
+            victory_core::scheduling::title_thread(thread);
+        }
+        start.is_some_and(|start| address_in_module(start, c"")).then(OwnTls::save)
+    } else {
+        None
+    };
     // Starts in load order, ends in reverse, as the Windows loader does.
     let notify_one = |(image, dll_main): &(Arc<LoadedImage>, bool)| {
         // SAFETY: attached images have their imports bound.
@@ -330,25 +345,16 @@ impl OwnTls {
     }
 }
 
-/// Whether Rust's std started this thread (its start routine is in our
-/// exe): the title's main thread and our runtime's workers, which run
-/// title callbacks.
-fn started_by_rust() -> bool {
-    // SAFETY: the calling thread's pseudo handle.
-    starts_in(unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() }, c"")
-}
-
 /// Whether `thread`'s start routine lies in the module named `module`
 /// (empty: our exe).
 fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::CStr) -> bool {
+    thread_start(thread).is_some_and(|start| address_in_module(start, module))
+}
+
+fn thread_start(thread: windows_sys::Win32::Foundation::HANDLE) -> Option<usize> {
     use windows_sys::Wdk::System::Threading::{
         NtQueryInformationThread, ThreadQuerySetWin32StartAddress,
     };
-    use windows_sys::Win32::System::LibraryLoader::{
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        GetModuleHandleA, GetModuleHandleExW,
-    };
-
     let mut start = 0usize;
     // SAFETY: writes one pointer-sized start address.
     let status = unsafe {
@@ -360,6 +366,14 @@ fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::
             std::ptr::null_mut(),
         )
     };
+    (status == 0).then_some(start)
+}
+
+fn address_in_module(start: usize, module: &std::ffi::CStr) -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleHandleA, GetModuleHandleExW,
+    };
     let mut found = std::ptr::null_mut();
     let name = if module.is_empty() {
         std::ptr::null()
@@ -367,14 +381,13 @@ fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::
         module.as_ptr().cast()
     };
     // SAFETY: looks up the module containing an address, taking no reference.
-    status == 0
-        && unsafe {
-            GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                start as *const u16,
-                &mut found,
-            )
-        } != 0
+    (unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            start as *const u16,
+            &mut found,
+        )
+    } != 0)
         // SAFETY: a module handle by name (or our exe's); no reference taken.
         && found == unsafe { GetModuleHandleA(name) }
 }

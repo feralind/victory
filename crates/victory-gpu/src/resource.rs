@@ -1518,6 +1518,46 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     same.then_some(other)
 }
 
+/// When `VICTORY_BC_UAV_COMPANION=1`: if `this` is a placed 2D block-compressed
+/// texture `(w, h, layers)` at `address` and `TARGETS_AT` holds a GPU-written
+/// `(ceil(w/4), ceil(h/4), layers)` integer texture (`R32G32_UINT` for 8-byte
+/// blocks, `R32G32B32A32_UINT` for 16-byte blocks) at the same address, returns
+/// that integer producer so `CopyTextureRegion` can copy blocks into `this`.
+#[cfg(windows)]
+pub(crate) fn bc_alias_source(this: This) -> Option<This> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() || !crate::bc_uav::on() {
+        return None;
+    }
+    let r = resource(this);
+    if !r.host.placed.load(Relaxed)
+        || r.desc.dimension != 3
+        || r.desc.sample_count > 1
+    {
+        return None;
+    }
+    let (comp_fmt, _) = crate::bc_uav::companion_format(r.desc.format)?;
+    let (comp_w, comp_h, _) =
+        crate::bc_uav::companion_dims(r.desc.width, r.desc.height, r.desc.mip_levels)?;
+    let layers = r.desc.depth_or_array_size.max(1);
+    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let other = *targets.get(&(r.data() as u64))? as This;
+    let o = resource(other);
+    let ofmt = pc_format(o.desc.format);
+    let fmt_ok = match comp_fmt {
+        crate::bc_uav::R32G32_UINT => matches!(ofmt, 16 | 17),
+        crate::bc_uav::R32G32B32A32_UINT => matches!(ofmt, 1 | 3),
+        _ => false,
+    };
+    (o.desc.dimension == 3
+        && o.desc.sample_count <= 1
+        && o.desc.width == comp_w
+        && o.desc.height == comp_h
+        && o.desc.depth_or_array_size.max(1) == layers
+        && fmt_ok)
+        .then_some(other)
+}
+
 /// Whether host copies are made on first use. On by default;
 /// `VICTORY_LAZY_TEXTURES=0` makes each when the title creates its texture,
 /// as before.
@@ -2363,7 +2403,7 @@ impl HostTexture {
         self.flags
     }
 
-    fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
+    pub(crate) fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
@@ -2538,6 +2578,15 @@ fn host_texture_as(
         if d.flags & UNORDERED != 0 {
             DEPTH_UNORDERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        d.flags &= !UNORDERED;
+    }
+    // PC refuses unordered access on block-compressed textures; with
+    // `VICTORY_BC_UAV_COMPANION=1`, shaders write an integer companion texture
+    // and copy into this host BC texture instead (`crate::bc_uav`).
+    if crate::bc_uav::on()
+        && d.flags & UNORDERED != 0
+        && crate::bc_uav::companion_format(pc_format(d.format)).is_some()
+    {
         d.flags &= !UNORDERED;
     }
     d.format = pc_format(d.format);
@@ -2818,16 +2867,36 @@ fn hand_out_resource(
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::shadow::register(at, resource.data() as u64, desc.width);
     }
+    #[cfg(windows)]
+    if crate::host::fill_trace::track_resources() {
+        let at = std::ptr::from_ref::<Resource>(&resource) as usize;
+        let len = if desc.dimension == BUFFER {
+            desc.width
+        } else {
+            footprint(&desc).map_or(0, |f| f.size)
+        };
+        let backing = match &resource.backing {
+            Backing::Committed(_) => "committed".into(),
+            Backing::Address(_) => "address".into(),
+            Backing::Placed { heap, offset } => format!("placed heap={heap:p} offset={offset:#x}"),
+        };
+        crate::host::fill_trace::resource(at, resource.data() as usize, len as usize, desc.dimension == BUFFER,
+            format!("backing={backing} heap_properties={heap:?} heap_flags={heap_flags:#x} resource_flags={:#x} state={state:#x} desc={desc:?}", desc.flags));
+    }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
 
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
+        if crate::host::fill_trace::track_resources() {
+            crate::host::fill_trace::released(std::ptr::from_ref(self) as usize);
+        }
         // Out of the table of textures first: the sweep looks at the ones
         // in it, under its lock.
         if self.desc.dimension != BUFFER {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
+            crate::bc_uav::forget_target(address);
             crate::texback::released(address);
             crate::texlate::gone(address);
             textures().remove(&address);
@@ -3193,6 +3262,52 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     Some(out)
 }
 
+/// The title address and 14-word resource description of `this`, if non-null.
+#[cfg(windows)]
+pub(crate) fn desc_and_address(this: This) -> Option<(u64, [u32; 14])> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    // SAFETY: ResourceDesc is 56 bytes = [u32; 14].
+    let words = unsafe { std::ptr::from_ref(&r.desc).cast::<[u32; 14]>().read_unaligned() };
+    Some((r.data() as u64, words))
+}
+
+/// An already-created placed BC 2D texture at `address` matching `(width,
+/// height, layers, block_bytes)` regardless of resource flags or linear/sRGB
+/// variant, for `crate::bc_uav`.
+#[cfg(windows)]
+pub(crate) fn find_placed_bc_at(
+    address: u64,
+    width: u64,
+    height: u32,
+    layers: u16,
+    block_bytes: u64,
+) -> Option<This> {
+    if address == 0 {
+        return None;
+    }
+    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    for (&(at, desc), &ptr) in map.range((address, [0; 14])..=(address, [u32::MAX; 14])) {
+        if at != address {
+            break;
+        }
+        let w = u64::from(desc[4]) | u64::from(desc[5]) << 32;
+        let h = desc[6];
+        let l = (desc[7] as u16).max(1);
+        if desc[0] == 3
+            && w == width
+            && h == height
+            && l == layers
+            && crate::bc_uav::companion_format(desc[8]).is_some_and(|(_, b)| b == block_bytes)
+        {
+            return Some(ptr as This);
+        }
+    }
+    None
+}
+
 pub(crate) extern "system" fn create_placed(
     _: This,
     heap: This,
@@ -3256,12 +3371,41 @@ extern "system" fn resource_release(this: This) -> u32 {
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
     if !out.is_null() {
+        let r = resource(this);
         // SAFETY: checked non-null; the title passes room for a pointer.
-        unsafe { out.write(resource(this).data()) };
+        unsafe { out.write(r.data()) };
+        #[cfg(windows)]
+        if crate::host::fill_trace::on() && r.desc.dimension == BUFFER {
+            crate::host::fill_trace::access("map", r.data() as usize, r.desc.width as usize, 0);
+        }
     }
     S_OK
 }
-extern "system" fn unmap(_: This, _sub: u32, _written: *const c_void) {}
+extern "system" fn unmap(_this: This, _sub: u32, _written: *const c_void) {
+    #[cfg(windows)]
+    if crate::host::fill_trace::track_resources() {
+        let r = resource(_this);
+        if r.desc.dimension == BUFFER {
+            let width = r.desc.width as usize;
+            let mut range = [0; 2 * size_of::<usize>()];
+            let (from, to) = if _written.is_null() {
+                (0, width)
+            } else if crate::host::read_into(_written.cast(), &mut range) {
+                let (from, to) = range.split_at(size_of::<usize>());
+                (usize::from_ne_bytes(from.try_into().unwrap()), usize::from_ne_bytes(to.try_into().unwrap()))
+            } else {
+                return;
+            };
+            if from < to && to <= width {
+                let start = r.data() as usize + from;
+                crate::host::fill_trace::stage_cpu_store(start, to - from);
+                if crate::host::fill_trace::on() {
+                    crate::host::fill_trace::unmap(start, to - from, _this as usize);
+                }
+            }
+        }
+    }
+}
 extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.

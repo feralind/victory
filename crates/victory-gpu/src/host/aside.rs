@@ -29,7 +29,9 @@ impl Coming {
         let mut found = self.0.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(found) = found.take() {
-                WAITED.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let waited = began.elapsed();
+                WAITED.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+                crate::live_diag::time(crate::live_diag::Cost::CloseWait, waited);
                 return found;
             }
             found = self.1.wait(found).unwrap_or_else(|e| e.into_inner());

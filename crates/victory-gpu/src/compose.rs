@@ -1,9 +1,8 @@
-//! Two presented planes as one image: the console's display puts the second
-//! (the interface) over the first (the scene), each scaled to the screen.
-//! the title presents so on Series S.
+//! Composite the console's separate interface plane over the scene.
+//! Series S presents the two planes. Series X blends a separate UI
+//! texture into the title frame or sends it to FidelityFX frame generation.
 //!
-//! From the codec-d/cool_fox fork (641835a4, 581b0cb9). Only with
-//! `VICTORY_PLANES=1` ([`on`]); else the first plane is shown alone, as before.
+//! The two-plane compositor comes from codec-d/cool_fox (641835a4, 581b0cb9).
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -11,13 +10,14 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{PCSTR, s};
 
-use crate::host::Host;
+use crate::host::{Host, HostList};
 
 const SOURCE: &str = r#"
-#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), RootConstants(num32BitConstants=1, b0, visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
+cbuffer Settings : register(b0) { float ui_scale; };
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 [RootSignature(RS)]
 V vs(uint id : SV_VertexID) {
@@ -29,10 +29,41 @@ V vs(uint id : SV_VertexID) {
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
     float4 s = scene.SampleLevel(smooth_, v.uv, 0);
-    float4 o = over.SampleLevel(smooth_, v.uv, 0);
+    float2 uv = ui_scale == 1 ? v.uv : (v.uv - 0.5) / ui_scale + 0.5;
+    float4 o = any(uv < 0) || any(uv > 1) ? 0 : over.SampleLevel(smooth_, uv, 0);
     return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
 }
+[RootSignature(RS)]
+float4 ps_layer(V v) : SV_Target {
+    float2 uv = (v.uv - 0.5) / ui_scale + 0.5;
+    if (any(uv < 0) || any(uv > 1)) discard;
+    return over.SampleLevel(smooth_, uv, 0);
+}
 "#;
+
+/// `VICTORY_UI_SCALE=<0.5..1.0>`: shrink a separate title UI layer about
+/// the screen center. Unset or 1.0 uses the title's original scale.
+pub(crate) fn ui_scale() -> Option<f32> {
+    static SCALE: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| {
+        let spec = std::env::var("VICTORY_UI_SCALE").ok()?;
+        match parse_scale(&spec) {
+            Some(1.0) => None,
+            Some(scale) => Some(scale),
+            None => {
+                tracing::warn!(%spec, "VICTORY_UI_SCALE: expected 0.5 to 1.0");
+                None
+            }
+        }
+    })
+}
+
+fn parse_scale(spec: &str) -> Option<f32> {
+    spec.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|s| (0.5..=1.0).contains(s))
+}
 
 /// Whether a second presented plane is composed over the first
 /// (`VICTORY_PLANES`; on by default, `0` turns it off). It acts only when
@@ -78,13 +109,20 @@ fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
 
 impl Composer {
     pub(crate) fn new(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
+        Self::pipeline(&host.device, format, false)
+    }
+
+    fn pipeline(
+        device: &ID3D12Device,
+        format: DXGI_FORMAT,
+        layer: bool,
+    ) -> windows::core::Result<Self> {
         let (vs, ps) = (
             compile(s!("vs"), s!("vs_5_1"))?,
-            compile(s!("ps"), s!("ps_5_1"))?,
+            compile(if layer { s!("ps_layer") } else { s!("ps") }, s!("ps_5_1"))?,
         );
         // SAFETY: the blobs' own bytes, alive through the calls.
         unsafe {
-            let device = &host.device;
             // Not the blob: under Wine the host refuses the signature inside
             // it (E_FAIL), while a description read from the source's `RS`
             // and serialized here works, as the title's own signatures do.
@@ -112,8 +150,17 @@ impl Composer {
                 ..Default::default()
             };
             desc.RTVFormats[0] = format;
-            desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
-                D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+            desc.BlendState.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: layer.into(),
+                SrcBlend: D3D12_BLEND_ONE,
+                DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
+                BlendOp: D3D12_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D12_BLEND_ONE,
+                DestBlendAlpha: D3D12_BLEND_INV_SRC_ALPHA,
+                BlendOpAlpha: D3D12_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+                ..Default::default()
+            };
             let pso = device.CreateGraphicsPipelineState(&desc)?;
             Ok(Composer {
                 root,
@@ -138,18 +185,37 @@ impl Composer {
         (width, height): (u32, u32),
     ) -> windows::core::Result<()> {
         while self.views.len() <= slot {
-            let heap = unsafe {
-                host.device
-                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                        NumDescriptors: 2,
-                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                        NodeMask: 0,
-                    })?
-            };
-            self.views.push(heap);
+            self.views.push(views(&host.device)?);
         }
-        let views = &self.views[slot];
+        let scale = ui_scale().unwrap_or(1.0);
+        self.draw(
+            host,
+            list,
+            &self.views[slot],
+            planes.map(|(texture, format)| (Some(texture), format)),
+            host.rtv(Some(back), None),
+            (width, height),
+            scale,
+        );
+        if scale < 1.0 {
+            static LOG: std::sync::Once = std::sync::Once::new();
+            LOG.call_once(|| {
+                tracing::info!(scale, path = "display plane", "title UI layer scaled")
+            });
+        }
+        Ok(())
+    }
+
+    fn draw(
+        &self,
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        views: &ID3D12DescriptorHeap,
+        planes: [(Option<&ID3D12Resource>, DXGI_FORMAT); 2],
+        rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
+        (width, height): (u32, u32),
+        scale: f32,
+    ) {
         // SAFETY: an open list; the views are made in slots no frame in flight
         // reads; live textures.
         unsafe {
@@ -173,14 +239,14 @@ impl Composer {
                     },
                 };
                 host.device
-                    .CreateShaderResourceView(Some(plane.0), Some(&desc), at);
+                    .CreateShaderResourceView(plane.0, Some(&desc), at);
             }
-            let rtv = host.rtv(Some(back), None);
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
             list.SetGraphicsRootDescriptorTable(0, gpu);
+            list.SetGraphicsRoot32BitConstant(1, scale.to_bits(), 0);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
@@ -198,8 +264,73 @@ impl Composer {
             }]);
             list.DrawInstanced(3, 1, 0, 0);
         }
-        Ok(())
     }
+}
+
+pub(crate) fn views(device: &ID3D12Device) -> windows::core::Result<ID3D12DescriptorHeap> {
+    // SAFETY: a live device and a complete heap descriptor.
+    unsafe {
+        device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 2,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        })
+    }
+}
+
+/// Records an RGBA8 UI layer into an existing render target using
+/// premultiplied alpha. The source is shader-readable. A scratch target
+/// comes with its previous state and is cleared before drawing.
+pub(crate) fn record_ui(
+    list: &HostList,
+    layer: &ID3D12Resource,
+    target: &ID3D12Resource,
+    size: [u32; 2],
+    scale: f32,
+    scratch_state: Option<D3D12_RESOURCE_STATES>,
+) -> bool {
+    static PIPELINE: std::sync::OnceLock<Option<Composer>> = std::sync::OnceLock::new();
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
+    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let Some(pipeline) = PIPELINE.get_or_init(|| {
+        Composer::pipeline(&host.device, format, true)
+            .inspect_err(|error| {
+                tracing::warn!(%error, "could not create the UI scale pipeline");
+            })
+            .ok()
+    }) else {
+        return false;
+    };
+    let Ok(views) = list.ui_scale_views(&host.device) else {
+        return false;
+    };
+    list.keep(layer);
+    list.keep(target);
+    let rtv = host.rtv(Some(target), None);
+    if let Some(before) = scratch_state {
+        // SAFETY: a live scratch target in the state given by the caller.
+        unsafe {
+            list.list.ResourceBarrier(&[crate::host::transition(
+                target,
+                before,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )]);
+            list.list.ClearRenderTargetView(rtv, &[0.0; 4], None);
+        }
+    }
+    pipeline.draw(
+        host,
+        &list.list,
+        &views,
+        [(None, format), (Some(layer), format)],
+        rtv,
+        (size[0], size[1]),
+        scale,
+    );
+    true
 }
 
 /// Select a legal float-sampled view of a display plane, preserving a typed
@@ -225,6 +356,23 @@ pub(crate) fn view(d: &D3D12_RESOURCE_DESC) -> Option<DXGI_FORMAT> {
 #[cfg(all(test, feature = "diagnostics"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_scale_is_finite_and_in_range() {
+        assert_eq!(parse_scale(" 0.5 "), Some(0.5));
+        assert_eq!(parse_scale("0.8"), Some(0.8));
+        assert_eq!(parse_scale("1.0"), Some(1.0));
+        for bad in ["", "0.49", "1.01", "NaN", "inf"] {
+            assert_eq!(parse_scale(bad), None);
+        }
+    }
+
+    #[test]
+    fn ui_scale_shaders_compile() {
+        compile(s!("vs"), s!("vs_5_1")).unwrap();
+        compile(s!("ps"), s!("ps_5_1")).unwrap();
+        compile(s!("ps_layer"), s!("ps_5_1")).unwrap();
+    }
 
     #[test]
     fn composes_scaled_premultiplied_plane_on_gpu() {
@@ -275,8 +423,28 @@ mod tests {
         let output = texture(3);
         let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
         let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
         let cmds = &list.list;
         unsafe {
+            let check_pixels = |expected: [u8; 12]| {
+                cmds.ResourceBarrier(&[crate::host::transition(&output, target, copy)]);
+                let (buffer, footprint) =
+                    crate::capture::read_back(&host.device, cmds, &output).unwrap();
+                list.close();
+                host.execute(&[&list]);
+                host.device.GetDeviceRemovedReason().unwrap();
+                let mut mapped = std::ptr::null_mut();
+                buffer.Map(0, None, Some(&mut mapped)).unwrap();
+                let start = mapped.cast::<u8>().add(footprint.Offset as usize);
+                let pixels: [u8; 12] = std::slice::from_raw_parts(start, 12).try_into().unwrap();
+                buffer.Unmap(0, None);
+                assert!(
+                    pixels.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1),
+                    "expected {expected:?}, got {pixels:?}"
+                );
+                eprintln!("D3D12 UI-scale readback RGBA: {pixels:?}");
+                list.reset();
+            };
             cmds.ClearRenderTargetView(host.rtv(Some(&base), None), &[0.5, 0.0, 0.0, 1.0], None);
             let overlay_rtv = host.rtv(Some(&overlay), None);
             let colors = [
@@ -307,31 +475,22 @@ mod tests {
                     (3, 1),
                 )
                 .unwrap();
-            cmds.ResourceBarrier(&[crate::host::transition(
-                &output,
-                target,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-            let (buffer, footprint) =
-                crate::capture::read_back(&host.device, cmds, &output).unwrap();
-            list.close();
-            host.execute(&[&list]);
-            host.device.GetDeviceRemovedReason().unwrap();
-            let mut mapped = std::ptr::null_mut();
-            buffer.Map(0, None, Some(&mut mapped)).unwrap();
-            let start = mapped.cast::<u8>().add(footprint.Offset as usize);
-            let pixels: [u8; 12] = std::slice::from_raw_parts(start, 12).try_into().unwrap();
-            buffer.Unmap(0, None);
-            for (actual, expected) in pixels
-                .iter()
-                .zip([128, 0, 0, 255, 64, 128, 0, 255, 0, 0, 255, 255])
-            {
-                assert!(
-                    actual.abs_diff(expected) <= 1,
-                    "unexpected composite {pixels:?}"
-                );
-            }
-            eprintln!("D3D12 display-plane readback RGBA: {pixels:?}");
+            check_pixels([128, 0, 0, 255, 64, 128, 0, 255, 0, 0, 255, 255]);
+
+            cmds.ResourceBarrier(&[crate::host::transition(&output, copy, target)]);
+            compositor.draw(
+                host,
+                cmds,
+                &compositor.views[0],
+                [(Some(&base), format), (Some(&overlay), format)],
+                host.rtv(Some(&output), None),
+                (3, 1),
+                0.5,
+            );
+            check_pixels([128, 0, 0, 255, 64, 128, 0, 255, 128, 0, 0, 255]);
+
+            assert!(record_ui(&list, &overlay, &output, [3, 1], 0.5, Some(copy)));
+            check_pixels([0, 0, 0, 0, 0, 128, 0, 128, 0, 0, 0, 0]);
         }
     }
 }

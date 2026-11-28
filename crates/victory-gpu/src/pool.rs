@@ -54,7 +54,22 @@ pub(crate) fn reclaim_on() -> bool {
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
+    let vram_pressure = crate::vram_budget::pressured();
+    if vram_pressure {
+        SPARES.store(0, Ordering::Relaxed);
+        if let Ok(mut pool) = TEXTURES.try_lock() {
+            let before = pool.blocks();
+            pool.reclaim(now(), 0, true);
+            let released = before - pool.blocks();
+            if released != 0 {
+                tracing::info!(released_mib = released as u64 * (BLOCK >> 20), "VRAM budget guard released empty texture blocks");
+            }
+        }
+    }
     if !crate::residency::on() {
+        if vram_pressure {
+            return;
+        }
         let limit = spares(memory, crate::host::keep_freed());
         SPARES.store(limit, Ordering::Relaxed);
         if reclaim_on()
@@ -70,10 +85,12 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // not at the pool's next allocation.)
     let pressure = crate::residency::pressured();
     let limit = spares(memory, crate::host::keep_freed() && !pressure);
-    SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
-    if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, limit, true);
+    if !vram_pressure {
+        SPARES.store(limit, Ordering::Relaxed);
+        if let Ok(mut pool) = TEXTURES.try_lock() {
+            pool.reclaim(tick, limit, true);
+        }
     }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {

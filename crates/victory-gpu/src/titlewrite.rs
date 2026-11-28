@@ -103,7 +103,7 @@ pub fn import(name: &str, address: usize) -> usize {
     let on = crate::ab::bit("VICTORY_COPY_BESIDE").is_some() || copies_on();
     #[cfg(not(feature = "diagnostics"))]
     let on = copies_on();
-    if !on {
+    if !on && !crate::host::fill_trace::track_resources() {
         return address;
     }
     REAL[which].store(address, Relaxed);
@@ -138,9 +138,16 @@ unsafe extern "system-unwind" fn shift(to: *mut u8, from: *const u8, n: usize) -
 unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8 {
     // SAFETY: the host's function, noted by `import` before the title ran.
     let real: Copy = unsafe { std::mem::transmute(real) };
+    crate::host::fill_trace::stage_cpu_store(to as usize, n);
+    let trace = if crate::host::fill_trace::on() {
+        crate::host::fill_trace::access("cpu-copy-read", from as usize, n, 0);
+        crate::host::fill_trace::before(to as usize, n)
+    } else { None };
     if n == 0 || !crate::watch::guards_any(to as usize, n) || !copies_on() || overlap(to as usize, from as usize, n) {
         // SAFETY: by the caller.
-        return unsafe { real(to, from, n) };
+        let result = unsafe { real(to, from, n) };
+        crate::host::fill_trace::after(trace, "cpu-store", 0, from as usize);
+        return result;
     }
     let same = |at: usize, offset: usize, len: usize| {
         // SAFETY: both are the title's, the one read-only by our hand, the other read by it next.
@@ -151,15 +158,20 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
         // our view of the pages.
         unsafe { real(at as *mut u8, from.add(offset), len) };
     });
+    crate::host::fill_trace::after(trace, "cpu-store", 0, from as usize);
     to
 }
 
 unsafe extern "system-unwind" fn set(to: *mut u8, byte: i32, n: usize) -> *mut u8 {
     // SAFETY: as in `copied`.
     let real: Set = unsafe { std::mem::transmute(REAL[2].load(Relaxed)) };
+    crate::host::fill_trace::stage_cpu_store(to as usize, n);
+    let trace = if crate::host::fill_trace::on() { crate::host::fill_trace::before(to as usize, n) } else { None };
     if n == 0 || !crate::watch::guards_any(to as usize, n) || !copies_on() {
         // SAFETY: the title's, as it asked for it.
-        return unsafe { real(to, byte, n) };
+        let result = unsafe { real(to, byte, n) };
+        crate::host::fill_trace::after(trace, "cpu-store", 0, 0);
+        return result;
     }
     let same = |at: usize, _: usize, len: usize| {
         // SAFETY: the title's, read-only by our hand.
@@ -169,6 +181,7 @@ unsafe extern "system-unwind" fn set(to: *mut u8, byte: i32, n: usize) -> *mut u
         // SAFETY: as in `copied`.
         unsafe { real(at as *mut u8, byte, len) };
     });
+    crate::host::fill_trace::after(trace, "cpu-store", 0, 0);
     to
 }
 
@@ -396,6 +409,7 @@ pub(crate) fn store(context: &mut windows_sys::Win32::System::Diagnostics::Debug
         }
         return false;
     }
+    let trace = if crate::host::fill_trace::on() { crate::host::fill_trace::before(store.at, store.size) } else { None };
     let mut done = false;
     let put = crate::watch::put_beside(store.at / BLOCK, A_STORE, |delta| {
         // SAFETY: the bytes the title is storing to, at our view of them.
@@ -413,6 +427,7 @@ pub(crate) fn store(context: &mut windows_sys::Win32::System::Diagnostics::Debug
         add(4);
         return false;
     }
+    crate::host::fill_trace::after(trace, "cpu-store", 0, rip);
     context.Rip += store.len as u64;
     site.fetch_add(1, Relaxed);
     add(3);

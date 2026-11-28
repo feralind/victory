@@ -354,6 +354,7 @@ pub(crate) fn title_thread() {
 /// are, while the recording goes on: what they do outside our calls (a loop
 /// on a value in memory has no event of its own).
 fn sample() {
+    victory_core::scheduling::background_worker();
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext};
     use windows_sys::Win32::System::Threading::{
@@ -556,6 +557,7 @@ pub(crate) fn presented() {
     };
     drop(stage);
     let write = move || {
+        victory_core::scheduling::background_worker();
         let after = super::report::Threads::now();
         // The spans under way at the last present end first.
         std::thread::sleep(std::time::Duration::from_millis(250));

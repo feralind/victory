@@ -1101,6 +1101,16 @@ pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(
 pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
+fn count_drop(pipeline: Option<usize>) {
+    DROPPED.fetch_add(1, Ordering::Relaxed);
+    if crate::live_diag::on() {
+        crate::live_diag::add(crate::live_diag::Cost::Dropped, 1);
+        if pipeline.is_some_and(|p| crate::pipeline::is_pending(p as This)) {
+            crate::live_diag::add(crate::live_diag::Cost::PendingDrop, 1);
+        }
+    }
+}
+
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
 fn dropped(pipeline: usize) {
@@ -1130,7 +1140,7 @@ type TargetKey = (usize, (usize, [u32; 7]));
 /// streams of a cutscene frame reach further, and what lay past the first
 /// megabyte was never brought up to date - meshes without bodies, exploded
 /// triangles. `VICTORY_ROOT_VIEW_MB` sets a limit again.)
-fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
+fn root_view(list: &HostList, address: u64, srv: bool, slot: u32) -> Option<u64> {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
         std::env::var("VICTORY_ROOT_VIEW_MB")
@@ -1149,7 +1159,11 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
         crate::book::root(gpu, len);
         return Some(gpu);
     }
-    list.fill_scratch(address as *const u8, len)
+    let result = list.fill_scratch(address as *const u8, len);
+    if result.is_some() && len as usize == crate::host::fill_trace::SIZE && crate::host::fill_trace::on() {
+        list.fill_trace_note(address as usize, len as usize, "bind-root-cbv", slot as usize);
+    }
+    result
 }
 
 macro_rules! once {
@@ -1267,8 +1281,12 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     if crate::picked::on() {
         crate::picked::shown(unordered, all);
     }
-    #[cfg(feature = "diagnostics")]
-    let looked = std::time::Instant::now();
+    let looked = if cfg!(feature = "diagnostics") || crate::live_diag::on() {
+        std::time::Instant::now()
+    } else {
+        started
+    };
+    crate::live_diag::time(crate::live_diag::Cost::HeapScan, looked - started);
     // Per host copy, the span its picked views cover (merged from the cached
     // per-part spans rather than rescanning every slot in `ranges`).
     let (spans, views) = kept.spans();
@@ -1349,6 +1367,10 @@ impl State {
             list.list
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
         };
+    }
+
+    pub(crate) fn fill_trace_pipeline(&self) -> usize {
+        self.pipeline
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -2069,7 +2091,7 @@ impl State {
                         }
                         continue;
                     }
-                    let Some(mut gpu) = root_view(list, address, srv) else {
+                    let Some(mut gpu) = root_view(list, address, srv, param) else {
                         continue;
                     };
                     if biased {
@@ -2123,6 +2145,7 @@ impl State {
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
         list.twins_written();
+        list.bc_uavs_written();
         true
     }
 
@@ -2171,6 +2194,9 @@ impl State {
             if writes {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, len, pipeline);
+                if crate::host::fill_trace::on() {
+                    list.fill_trace_note(a as usize, len as usize, "root-uav", param as usize);
+                }
                 s.gpu_writes(list, a, len);
             }
         };
@@ -2612,6 +2638,7 @@ impl State {
         let mut since_asked = 0u64;
         if !room {
             HEAP_TEXTURES_FULL.fetch_add(1, Ordering::Relaxed);
+            crate::live_diag::add(crate::live_diag::Cost::VramRefused, 1);
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
@@ -2762,10 +2789,34 @@ impl State {
             // textures had each of them looked at every fourth frame: 5.2
             // million looks in a run of 1 million, run lg3.)
             let mut by_guards: Option<(u8, u64)> = None;
-            if let Some((at, len, print, looks, uploaded, was_live)) =
+            if let Some(((at, len, mut print, looks, uploaded, was_live), snapshot)) =
                 host.texture_slot_checked(index)
             {
-                let sampled_same = crate::texture::fingerprint_for(at, len, was_live) == print;
+                let stats = &crate::texture::COMPLETED_WRITES;
+                if let Some(snapshot) = &snapshot {
+                    match snapshot.get() {
+                        Some(Some(staged)) => {
+                            print = staged.for_slot(was_live);
+                            stats[0].fetch_add(1, Ordering::Relaxed);
+                        }
+                        // The list may still be in flight or may never be
+                        // submitted. Bound the wait so the slot can retry.
+                        None if frame.saturating_sub(uploaded) < 120 => {
+                            host.texture_slot_wait_for_snapshot(index, write, frame);
+                            continue;
+                        }
+                        _ => {
+                            // No published snapshot: retry instead of
+                            // treating current title memory as uploaded.
+                            print = 0;
+                            stats[2].fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                let sampled_same = print != 0 && crate::texture::fingerprint_for(at, len, was_live) == print;
+                if snapshot.is_some() && print != 0 && !sampled_same {
+                    stats[1].fetch_add(1, Ordering::Relaxed);
+                }
                 if sampled_same && !was_live && crate::texture::written_since_upload(at, len) {
                     let last = usize::from(looks) + 1 >= RECHECK_FRAMES.len();
                     by_guards = Some((looks.saturating_add(u8::from(!last)), next_look(looks, false).unwrap_or(ALIASED_RECHECK)));
@@ -2814,13 +2865,13 @@ impl State {
                     continue;
                 }
                 if by_guards.is_none() {
-                    if recheck_soon() {
+                    if snapshot.is_some() || recheck_soon() {
                         again_in = 1;
                     }
                     live = live_textures();
                 }
-                let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
-                if by_guards.is_none() && (n < 200 || n.is_multiple_of(1000)) {
+                let n = if print != 0 { HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed) } else { 0 };
+                if print != 0 && by_guards.is_none() && (n < 200 || n.is_multiple_of(1000)) {
                     // Whether its pages are the title's at other addresses
                     // too: what is written there is told of there alone.
                     let elsewhere = crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize);
@@ -2955,6 +3006,12 @@ impl State {
                     continue;
                 }
             };
+            if list.bc_uav_read(resource) {
+                crate::list::ensure_state(list, resource, SHADER_RESOURCE);
+                at_once();
+                host.texture_slot_done(index, write, None);
+                continue;
+            }
             let texture = crate::resource::host_resource(resource);
             // No host copy for want of the card's memory: the slot stays in
             // the queue and is looked at again once the card may have room
@@ -3132,7 +3189,10 @@ impl State {
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
             match memory {
                 // Whole and uploaded: looked at again (see above).
-                Some((at, len)) => {
+                Some((at, Some(snapshot))) => {
+                    host.texture_slot_snapshot(index, write, frame, at, live, snapshot);
+                }
+                Some(((at, len), None)) => {
                     let print = crate::texture::fingerprint_for(at, len, live);
                     host.texture_slot_recheck(
                         index, write, frame + again_in, (at, len), print, 0, frame, live,
@@ -3188,13 +3248,13 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_drop(None);
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_drop(None);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -3207,7 +3267,7 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "a dispatch without a host pipeline dropped"
             );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_drop(Some(self.pipeline));
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -3220,7 +3280,7 @@ impl State {
             return;
         }
         if !self.bind(list, p, true) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_drop(None);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -3434,25 +3494,30 @@ impl State {
         crate::framegen::keep_before_ui(&host.device, list, &texture);
     }
 
-    /// Frame generation: the UI layer that draw lays over the frame goes to
-    /// the proxy swap chain instead ([`crate::framegen::keep_ui_layer`]);
-    /// true if the draw is to be left out.
-    #[cfg(feature = "diagnostics")]
-    fn ui_layer_to_proxy(&self, list: &HostList) -> bool {
+    /// Handles a separate title UI texture at its full-screen composite.
+    /// Returns true when the proxy or the host's scaled blend owns the draw.
+    fn composite_ui(&mut self, list: &HostList, starts_at_zero: bool) -> bool {
         const SHADER_READ: u32 = 0x40 | 0x80;
-        if !crate::framegen::enabled() || self.targets.len() != 1 {
+        let scale = crate::compose::ui_scale();
+        #[cfg(feature = "diagnostics")]
+        let framegen = crate::framegen::enabled();
+        #[cfg(not(feature = "diagnostics"))]
+        let framegen = false;
+        if (scale.is_none() && !framegen) || self.targets.len() != 1 {
             return false;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return false };
         if !p.over {
             return false;
         }
-        let Some(target) = crate::resource::host_resource(self.targets[0] as This) else { return false };
+        let target_resource = self.targets[0] as This;
+        let Some(target) = crate::resource::host_resource(target_resource) else { return false };
         // SAFETY: a live resource.
-        let size = unsafe { target.GetDesc() };
-        let size = [size.Width as u32, size.Height];
+        let desc = unsafe { target.GetDesc() };
+        let size = [desc.Width as u32, desc.Height];
         // The layer: the texture of the target's size its pixel stage reads.
         let mut layer = None;
+        let mut ambiguous = false;
         for stage in p.stages.iter().filter(|s| s.shader.stage == "pixel") {
             for u in &stage.translated().used {
                 let (RootType::Table, Some(Root::Table(table))) = (u.root, self.roots_ref(false).get(usize::from(u.slot))) else {
@@ -3465,14 +3530,67 @@ impl State {
                     // SAFETY: a live resource.
                     let d = unsafe { t.GetDesc() };
                     if [d.Width as u32, d.Height] == size {
+                        ambiguous |= layer.as_ref().is_some_and(|(previous, _)| *previous != r as This);
                         layer = Some((r as This, t.clone()));
                     }
                 }
             }
         }
-        let (Some((resource, texture)), Some(host)) = (layer, crate::host::host()) else { return false };
+        let Some((resource, texture)) = layer else { return false };
+        let format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+        let scale = scale.filter(|_| {
+            // SAFETY: this reference owns a live texture.
+            let source = unsafe { texture.GetDesc() };
+            !ambiguous && texture.as_raw() != target.as_raw()
+                && source.Format == format && source.MipLevels == 1
+                && crate::compose::view(&source).is_some()
+        });
+        if scale.is_none() && !framegen {
+            return false;
+        }
         crate::list::ensure_state(list, resource, SHADER_READ);
-        crate::framegen::keep_ui_layer(&host.device, list, &texture, size)
+        #[cfg(feature = "diagnostics")]
+        if framegen
+            && let Some(host) = crate::host::host()
+            && let Some(scaled) = crate::framegen::keep_ui_layer(&host.device, list, &texture, size, scale)
+        {
+            if let (true, Some(scale)) = (scaled, scale) {
+                self.replay(list);
+                static LOG: std::sync::Once = std::sync::Once::new();
+                LOG.call_once(|| tracing::info!(scale, path = "FidelityFX", "title UI layer scaled"));
+            }
+            return true;
+        }
+        // Scaling replaces the title composite, so require a single full-size
+        // source and a full-screen, depth-free pass to a plain RGBA8 target.
+        #[cfg(feature = "diagnostics")]
+        if crate::pipeline::is_skipped(self.pipeline as This) {
+            return false;
+        }
+        let scale = scale.filter(|_| {
+            let [viewport] = self.viewports.as_slice() else { return false };
+            let [scissor] = self.scissors.as_slice() else { return false };
+            starts_at_zero && p.slots == 0
+                && self.topology == windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32
+                && self.depth == 0 && self.target_handles.len() == 1
+                && desc.Format == format && desc.MipLevels == 1
+                && crate::compose::view(&desc).is_some()
+                && viewport.TopLeftX == 0.0 && viewport.TopLeftY == 0.0
+                && viewport.Width == size[0] as f32 && viewport.Height == size[1] as f32
+                && scissor.left <= 0 && scissor.top <= 0
+                && scissor.right >= size[0] as i32 && scissor.bottom >= size[1] as i32
+        });
+        let Some(scale) = scale else { return false };
+        crate::list::ensure_state(list, target_resource, D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32);
+        if !crate::compose::record_ui(list, &texture, target, size, scale, None) {
+            return false;
+        }
+        self.replay(list);
+        self.drew(list, Some(p));
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+        static LOG: std::sync::Once = std::sync::Once::new();
+        LOG.call_once(|| tracing::info!(scale, path = "title composite", "title UI layer scaled"));
+        true
     }
 
     /// `VICTORY_TRACE_SHADER=<hash>` (diagnostics): every draw of a pipeline
@@ -3775,7 +3893,7 @@ impl State {
                 Err(_) => false,
             };
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_drop(Some(self.pipeline));
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -4163,6 +4281,9 @@ impl State {
                         };
                         let slot = (std::ptr::from_ref(heap) as usize, index);
                         list.defer_constants(to, address as *const u8, size as usize, slot);
+                        if size as usize == crate::host::fill_trace::SIZE && crate::host::fill_trace::on() {
+                            list.fill_trace_note(address as usize, size as usize, "bind-table-cbv", index as usize);
+                        }
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
@@ -4312,10 +4433,10 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        #[cfg(feature = "diagnostics")]
         if vertices == 3 && instances == 1 {
+            #[cfg(feature = "diagnostics")]
             self.keep_frame_before_ui(list);
-            if self.ui_layer_to_proxy(list) {
+            if self.composite_ui(list, first == 0 && first_instance == 0) {
                 return;
             }
         }
@@ -4346,7 +4467,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_drop(Some(self.pipeline));
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -4451,7 +4572,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            count_drop(Some(self.pipeline));
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -4998,6 +5119,13 @@ impl RecordHash {
 
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
     const UNORDERED_ACCESS: u32 = 0x8;
+    if kind == ResourceType::Uav
+        && crate::bc_uav::on()
+        && let Some((companion, mip)) = crate::bc_uav::for_uav_view(view)
+    {
+        list.bc_uav_write(companion, mip);
+        return;
+    }
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
@@ -5010,6 +5138,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             if STORES.get() || !write_skip() {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(address, len, 0);
+                if crate::host::fill_trace::on() {
+                    list.fill_trace_note(address as usize, len as usize, "table-uav", 0);
+                }
                 shadow.gpu_writes(list, address, len);
             } else {
                 #[cfg(feature = "diagnostics")]
@@ -5025,9 +5156,12 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
-            let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
-            if !aliased
+            let bc_synced = list.bc_uav_read(*resource as This);
+            let aliased = !bc_synced
+                && crate::resource::alias_of(*resource as This)
+                    .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            if !bc_synced
+                && !aliased
                 && let Some(t) = crate::resource::host_copy(*resource as This)
                 && t.flags() & 0x7 == 0
             {
