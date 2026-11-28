@@ -2875,13 +2875,28 @@ fn hand_out_resource(
         } else {
             footprint(&desc).map_or(0, |f| f.size)
         };
-        let backing = match &resource.backing {
-            Backing::Committed(_) => "committed".into(),
-            Backing::Address(_) => "address".into(),
-            Backing::Placed { heap, offset } => format!("placed heap={heap:p} offset={offset:#x}"),
+        let creation = if crate::host::fill_trace::on() {
+            let backing = match &resource.backing {
+                Backing::Committed(_) => "committed".into(),
+                Backing::Address(_) => "address".into(),
+                Backing::Placed { heap, offset } => {
+                    format!("placed heap={heap:p} offset={offset:#x}")
+                }
+            };
+            format!(
+                "backing={backing} heap_properties={heap:?} heap_flags={heap_flags:#x} resource_flags={:#x} state={state:#x} desc={desc:?}",
+                desc.flags
+            )
+        } else {
+            String::new()
         };
-        crate::host::fill_trace::resource(at, resource.data() as usize, len as usize, desc.dimension == BUFFER,
-            format!("backing={backing} heap_properties={heap:?} heap_flags={heap_flags:#x} resource_flags={:#x} state={state:#x} desc={desc:?}", desc.flags));
+        crate::host::fill_trace::resource(
+            at,
+            resource.data() as usize,
+            len as usize,
+            desc.dimension == BUFFER,
+            creation,
+        );
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }

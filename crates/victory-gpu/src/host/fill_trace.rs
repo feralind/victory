@@ -1,11 +1,15 @@
 //! Compare-only tracing for the recurring learned upload fill.
 use super::{Host, HostList, Line, Step, card_steps};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
+
+#[path = "fill_trace_index.rs"]
+mod index;
+use index::Coverage;
 
 pub(crate) const SIZE: usize = 544;
 const DETAIL_FRAMES: u64 = 300;
@@ -70,13 +74,52 @@ struct Xmem {
 }
 
 #[derive(Default)]
+struct ResourceIndex {
+    starts: BTreeSet<(usize, usize, u64)>,
+    coverage: Coverage,
+}
+
+impl ResourceIndex {
+    fn change(&mut self, resource: &Resource, insert: bool) {
+        let Resource {
+            start,
+            len,
+            generation,
+            ..
+        } = *resource;
+        let key = (start, len, generation);
+        if insert {
+            self.starts.insert(key);
+        } else {
+            self.starts.remove(&key);
+        }
+        self.coverage.change(start, start + len, generation, insert);
+    }
+
+    fn size(&self, start: usize, len: usize) -> Option<usize> {
+        if let Some(&(at, size, _)) = self.starts.range((start, 0, 0)..).next() {
+            if at == start {
+                return Some(size);
+            }
+        }
+        // The old diagnostic also recognized a containing resource for a
+        // zero-length query. Exact starts were already handled above.
+        self.coverage
+            .hit(start, start.saturating_add(len.max(1)))
+            .map(|hit| hit.min_len)
+    }
+}
+
+#[derive(Default)]
 struct Sites {
     resources: HashMap<usize, Resource>,
+    resource_index: Option<ResourceIndex>,
     allocations: BTreeMap<usize, Xmem>,
+    allocation_coverage: Coverage,
     exact: BTreeMap<usize, Vec<u64>>,
     previous: HashMap<Site, u64>,
     cpu_written: std::collections::HashSet<u64>,
-    stage_buffers: BTreeMap<usize, Vec<StageSite>>,
+    stage_buffers: BTreeMap<(usize, usize), BTreeSet<u64>>,
     stage_first_submit: HashMap<StageSite, u64>,
     focused: Option<Site>,
     next: u64,
@@ -88,31 +131,39 @@ impl Sites {
     }
 
     fn unique_stage_buffer(&self, start: usize, len: usize) -> Option<StageSite> {
-        let site = self
-            .stage_buffers
-            .get(&start)?
-            .iter()
-            .find(|site| site.len == len)?;
-        (!self
-            .resources
-            .values()
-            .any(|r| r.generation != site.generation && site.overlaps(r.start, r.len)))
-        .then_some(*site)
+        let &generation = self.stage_buffers.get(&(start, len))?.first()?;
+        if self
+            .resource_index
+            .as_ref()?
+            .coverage
+            .has_other(start, start + len, generation)
+        {
+            return None;
+        }
+        Some(StageSite {
+            start,
+            len,
+            generation,
+        })
     }
 
     fn insert(&mut self, id: usize, start: usize, len: usize, buffer: bool, creation: String) {
         self.next += 1;
         let generation = self.next;
-        self.resources.insert(
-            id,
-            Resource {
-                start,
-                len,
-                generation,
-                buffer,
-                creation,
-            },
-        );
+        let resource = Resource {
+            start,
+            len,
+            generation,
+            buffer,
+            creation,
+        };
+        if let Some(index) = &mut self.resource_index {
+            if let Some(previous) = self.resources.get(&id) {
+                index.change(previous, false);
+            }
+            index.change(&resource, true);
+        }
+        self.resources.insert(id, resource);
         if buffer && len == SIZE && start.checked_add(SIZE).is_some() {
             self.exact.entry(start).or_default().push(generation);
         }
@@ -120,26 +171,26 @@ impl Sites {
 
     fn insert_stage_buffer(&mut self, start: usize, len: usize) {
         self.stage_buffers
-            .entry(start)
+            .entry((start, len))
             .or_default()
-            .push(StageSite {
-                start,
-                len,
-                generation: self.next,
-            });
+            .insert(self.next);
     }
 
     fn remove(&mut self, id: usize) {
         let Some(resource) = self.resources.remove(&id) else {
             return;
         };
+        if let Some(index) = &mut self.resource_index {
+            index.change(&resource, false);
+        }
         if !resource.buffer {
             return;
         }
-        if let Some(sites) = self.stage_buffers.get_mut(&resource.start) {
-            sites.retain(|site| site.generation != resource.generation);
-            if sites.is_empty() {
-                self.stage_buffers.remove(&resource.start);
+        let key = (resource.start, resource.len);
+        if let Some(generations) = self.stage_buffers.get_mut(&key) {
+            generations.remove(&resource.generation);
+            if generations.is_empty() {
+                self.stage_buffers.remove(&key);
             }
         }
         self.stage_first_submit.remove(&StageSite {
@@ -170,13 +221,9 @@ impl Sites {
     fn stage_written(&mut self, start: usize, len: usize) {
         let end = start.saturating_add(len);
         let min = start.saturating_sub(super::fill_stage::MAX_FILL - 1);
-        for site in self
-            .stage_buffers
-            .range(min..end)
-            .flat_map(|(_, sites)| sites)
-        {
-            if site.overlaps(start, len) {
-                self.cpu_written.insert(site.generation);
+        for (&(at, width), generations) in self.stage_buffers.range((min, 0)..(end, 0)) {
+            if len != 0 && start < at + width {
+                self.cpu_written.extend(generations);
             }
         }
     }
@@ -343,15 +390,7 @@ pub(super) fn registered(start: usize, len: usize) -> Option<StageSite> {
 }
 
 pub(super) fn registered_size(start: usize, len: usize) -> Option<usize> {
-    state()
-        .sites
-        .resources
-        .values()
-        .filter(|r| {
-            r.start == start || (r.start < start.saturating_add(len) && start < r.start + r.len)
-        })
-        .min_by_key(|r| (r.start != start, r.len))
-        .map(|r| r.len)
+    state().sites.resource_index.as_ref()?.size(start, len)
 }
 
 pub(super) fn learn_stage(site: StageSite, submit: u64) -> bool {
@@ -438,7 +477,8 @@ fn log(budget: &mut Budget, args: std::fmt::Arguments<'_>) {
 
 pub fn xmem_allocated(at: usize, len: usize, protect: u32, kind: u32, flags: u64) {
     if track_resources() && len != 0 {
-        state().sites.allocations.insert(
+        let mut state = state();
+        let previous = state.sites.allocations.insert(
             at,
             Xmem {
                 len,
@@ -447,27 +487,57 @@ pub fn xmem_allocated(at: usize, len: usize, protect: u32, kind: u32, flags: u64
                 flags,
             },
         );
+        if super::fill_stage::on() {
+            let coverage = &mut state.sites.allocation_coverage;
+            if let Some(previous) = previous {
+                coverage.change(at, at.saturating_add(previous.len), at as u64, false);
+            }
+            coverage.change(at, at.saturating_add(len), at as u64, true);
+        }
     }
 }
 
 pub(crate) fn xmem_freed(at: usize, len: usize) {
     let mut state = state();
-    if super::fill_stage::on() {
+    let sites = &mut state.sites;
+    let staging = super::fill_stage::on();
+    if staging {
         let extent = if len == 0 {
-            state.sites.allocations.get(&at).map_or(1, |a| a.len)
+            sites.allocations.get(&at).map_or(1, |a| a.len)
         } else {
             len
         };
-        state.sites.stage_written(at, extent);
+        sites.stage_written(at, extent);
     }
     if len == 0 {
-        state.sites.allocations.remove(&at);
+        if let Some(allocation) = sites.allocations.remove(&at) {
+            if staging {
+                sites.allocation_coverage.change(
+                    at,
+                    at.saturating_add(allocation.len),
+                    at as u64,
+                    false,
+                );
+            }
+        }
     } else {
         let end = at.saturating_add(len);
-        state
-            .sites
-            .allocations
-            .retain(|&base, allocation| base >= end || base.saturating_add(allocation.len) <= at);
+        if staging {
+            while let Some(hit) = sites.allocation_coverage.hit(at, end) {
+                let base = hit.id as usize;
+                let allocation = sites.allocations.remove(&base).unwrap();
+                sites.allocation_coverage.change(
+                    base,
+                    base.saturating_add(allocation.len),
+                    hit.id,
+                    false,
+                );
+            }
+        } else {
+            sites.allocations.retain(|&base, allocation| {
+                base >= end || base.saturating_add(allocation.len) <= at
+            });
+        }
     }
 }
 
@@ -476,7 +546,14 @@ pub(crate) fn resource(id: usize, start: usize, len: usize, buffer: bool, creati
         return;
     }
     let mut state = state();
-    let stage_buffer = super::fill_stage::on() && buffer && len <= super::fill_stage::MAX_FILL;
+    let staging = super::fill_stage::on();
+    if staging {
+        state
+            .sites
+            .resource_index
+            .get_or_insert_with(Default::default);
+    }
+    let stage_buffer = staging && buffer && len <= super::fill_stage::MAX_FILL;
     if stage_buffer {
         STAGE_GENERATION.store(state.sites.next + 1, std::sync::atomic::Ordering::Release);
     }
@@ -484,7 +561,7 @@ pub(crate) fn resource(id: usize, start: usize, len: usize, buffer: bool, creati
     if stage_buffer {
         state.sites.insert_stage_buffer(start, len);
     }
-    if super::fill_stage::on() && !on() {
+    if staging && !on() {
         return;
     }
     if let Some(site) = state.sites.focused {
@@ -1345,6 +1422,122 @@ pub(crate) fn tick() {
 mod fill_trace_tests {
     use super::*;
 
+    fn indexed_sites() -> Sites {
+        Sites {
+            resource_index: Some(ResourceIndex::default()),
+            ..Sites::default()
+        }
+    }
+
+    fn scan_unique(sites: &Sites, site: StageSite) -> Option<StageSite> {
+        (!sites
+            .resources
+            .values()
+            .any(|r| r.generation != site.generation && site.overlaps(r.start, r.len)))
+        .then_some(site)
+    }
+
+    fn scan_size(sites: &Sites, start: usize, len: usize) -> Option<usize> {
+        sites
+            .resources
+            .values()
+            .filter(|r| {
+                r.start == start || (r.start < start.saturating_add(len) && start < r.start + r.len)
+            })
+            .min_by_key(|r| (r.start != start, r.len))
+            .map(|r| r.len)
+    }
+
+    #[test]
+    fn stage_index_matches_scans_after_random_registration_churn() {
+        let mut random = 43u64;
+        let mut next = || {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random as usize
+        };
+        let mut sites = indexed_sites();
+        // Track the old insertion-order vectors independently of the new map.
+        let mut stages: BTreeMap<usize, Vec<StageSite>> = BTreeMap::new();
+        for tick in 0..2_000 {
+            let id = next() % 64;
+            if tick % 11 != 0 {
+                if let Some(r) = sites.resources.get(&id).filter(|r| r.buffer) {
+                    if let Some(entries) = stages.get_mut(&r.start) {
+                        entries.retain(|s| s.generation != r.generation);
+                    }
+                }
+                sites.remove(id);
+            }
+            if next() % 5 != 0 {
+                let base = [0, 0x10_0000_0000, usize::MAX - 0x40000][next() % 3];
+                let start = base + (next() % 256) * 64;
+                let len = [1, 64, SIZE, 8192, 65536, 196608][next() % 6];
+                let buffer = next() % 4 != 0;
+                sites.insert(id, start, len, buffer, String::new());
+                if buffer && len <= super::super::fill_stage::MAX_FILL {
+                    sites.insert_stage_buffer(start, len);
+                    stages.entry(start).or_default().push(StageSite {
+                        start,
+                        len,
+                        generation: sites.next,
+                    });
+                }
+            }
+            for (&start, entries) in &stages {
+                for len in [1, 64, SIZE, 8192, 65536] {
+                    let expected = entries
+                        .iter()
+                        .find(|s| s.len == len)
+                        .and_then(|&site| scan_unique(&sites, site));
+                    assert_eq!(
+                        sites.unique_stage_buffer(start, len),
+                        expected,
+                        "tick {tick} {start:#x}+{len}"
+                    );
+                }
+            }
+            let index = sites.resource_index.as_ref().unwrap();
+            for r in sites.resources.values() {
+                for (start, len) in [
+                    (r.start, 0),
+                    (r.start + 1, 0),
+                    (r.start.saturating_sub(1), next() % 200_000),
+                ] {
+                    assert_eq!(
+                        index.size(start, len),
+                        scan_size(&sites, start, len),
+                        "tick {tick} {start:#x}+{len}"
+                    );
+                }
+            }
+            assert_eq!(
+                index.size(usize::MAX - 0x20000, usize::MAX),
+                scan_size(&sites, usize::MAX - 0x20000, usize::MAX)
+            );
+            assert_eq!(index.size(usize::MAX, 0), None);
+        }
+    }
+
+    #[test]
+    fn stage_size_prefers_exact_start_and_keeps_half_open_boundaries() {
+        let mut sites = indexed_sites();
+        sites.insert(1, 0, 160, false, String::new());
+        sites.insert(2, 100, 100, true, String::new());
+        sites.insert(3, 110, 20, true, String::new());
+        sites.insert(4, 100, 90, false, String::new());
+        sites.insert(5, usize::MAX - 20, 20, false, String::new());
+        let index = sites.resource_index.as_ref().unwrap();
+        assert_eq!(index.size(100, 20), Some(90));
+        assert_eq!(index.size(101, 9), Some(90));
+        assert_eq!(index.size(101, 10), Some(20));
+        assert_eq!(index.size(130, 0), Some(90));
+        assert_eq!(index.size(200, 0), None);
+        assert_eq!(index.size(usize::MAX - 1, 10), Some(20));
+        assert_eq!(index.size(usize::MAX, 10), None);
+    }
+
     #[test]
     fn discovery_needs_an_exact_live_registration_and_distinct_blocked_submits() {
         let mut sites = Sites::default();
@@ -1384,7 +1577,7 @@ mod fill_trace_tests {
 
     #[test]
     fn stage_registration_rejects_partial_aliases_and_reused_generations() {
-        let mut sites = Sites::default();
+        let mut sites = indexed_sites();
         let start = 0x30000;
         sites.insert(1, start, SIZE, true, String::new());
         sites.insert_stage_buffer(start, SIZE);
@@ -1404,7 +1597,7 @@ mod fill_trace_tests {
 
     #[test]
     fn stage_learning_tracks_each_generation_across_submissions() {
-        let mut sites = Sites::default();
+        let mut sites = indexed_sites();
         sites.insert(1, 4096, SIZE, true, String::new());
         sites.insert_stage_buffer(4096, SIZE);
         sites.insert(2, 8192, 832, true, String::new());

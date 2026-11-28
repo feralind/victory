@@ -143,6 +143,10 @@ impl Writer {
         Self { shadow: None, from, to, copy: false, flight, fill_producer: None }
     }
 
+    pub(super) fn span(&self) -> (usize, usize) {
+        (self.from, self.to)
+    }
+
     pub(super) fn overlaps(&self, from: usize, to: usize) -> bool {
         from < to && self.from < self.to && self.from < to && from < self.to
     }
@@ -162,6 +166,12 @@ impl Writer {
 
 /// What `items` of the line write.
 pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
+    writers_in(items, |_, _| true)
+}
+
+/// Collect writers in their original order, deferring reference clones and
+/// producer lookups until their spans are relevant to the caller.
+pub(super) fn writers_in(items: &[Late], include: impl Fn(usize, usize) -> bool) -> Vec<Writer> {
     let mut out = Vec::new();
     let mut number = 0;
     for item in items {
@@ -169,45 +179,69 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
             Late::Run(flight) => {
                 number = flight.number;
                 for (shadow, ranges) in &flight.back {
-                    out.extend(ranges.iter().map(|&(from, to)| Writer {
-                        shadow: Some(shadow.clone()),
-                        from,
-                        to,
-                        copy: false,
-                        flight: number,
-                        fill_producer: flight.fill_producers.iter().find(|p| p.matches(shadow, from, to)).cloned(),
-                    }));
+                    for &(from, to) in ranges {
+                        if include(from, to) {
+                            out.push(Writer {
+                                shadow: Some(shadow.clone()),
+                                from,
+                                to,
+                                copy: false,
+                                flight: number,
+                                fill_producer: fill_stage::Producer::find(&flight.fill_producers, shadow, from, to),
+                            });
+                        }
+                    }
                 }
                 for &i in &flight.order {
                     for &(_, at, [row, rows, pitch]) in &flight.lists[i].host().deferred().backs {
-                        out.push(Writer {
+                        let to = at + rows.saturating_sub(1) * pitch + row;
+                        if include(at, to) {
+                            out.push(Writer {
+                                shadow: None,
+                                from: at,
+                                to,
+                                copy: false,
+                                flight: number,
+                                fill_producer: None,
+                            });
+                        }
+                    }
+                }
+                out.extend(
+                    flight
+                        .texture_back_ranges
+                        .iter()
+                        .filter(|&&(from, to)| include(from, to))
+                        .map(|&(from, to)| Writer {
                             shadow: None,
-                            from: at,
-                            to: at + rows.saturating_sub(1) * pitch + row,
+                            from,
+                            to,
                             copy: false,
                             flight: number,
                             fill_producer: None,
-                        });
-                    }
-                }
-                out.extend(flight.texture_back_ranges.iter().map(|&(from, to)| Writer {
-                    shadow: None,
-                    from,
-                    to,
-                    copy: false,
-                    flight: number,
-                    fill_producer: None,
-                }));
-                out.extend(flight.own.iter().flat_map(|own| own.copied(number)));
+                        }),
+                );
+                out.extend(
+                    flight
+                        .own
+                        .iter()
+                        .flat_map(|own| own.copied(number))
+                        .filter(|w| include(w.from, w.to)),
+                );
             }
-            Late::Write(at, _, bytes) => out.push(Writer {
-                shadow: None,
-                from: *at,
-                to: *at + *bytes,
-                copy: false,
-                flight: number,
-                fill_producer: None,
-            }),
+            Late::Write(at, _, bytes) => {
+                let to = *at + *bytes;
+                if include(*at, to) {
+                    out.push(Writer {
+                        shadow: None,
+                        from: *at,
+                        to,
+                        copy: false,
+                        flight: number,
+                        fill_producer: None,
+                    });
+                }
+            }
             Late::Signal(..) => {}
         }
     }

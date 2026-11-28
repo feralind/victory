@@ -51,10 +51,27 @@ impl Mirror {
 pub(super) struct Producer(Mirror);
 
 impl Producer {
-    pub(super) fn matches(&self, shadow: &Arc<Shadow>, from: usize, to: usize) -> bool {
-        self.0.site.start == from
-            && from.checked_add(self.0.site.len) == Some(to)
-            && Arc::ptr_eq(&self.0.shadow, shadow)
+    fn key(&self) -> (usize, usize, *const Shadow) {
+        let mirror = &self.0;
+        (
+            mirror.site.start,
+            mirror.site.len,
+            Arc::as_ptr(&mirror.shadow),
+        )
+    }
+
+    pub(super) fn find(
+        sorted: &[Arc<Self>],
+        shadow: &Arc<Shadow>,
+        from: usize,
+        to: usize,
+    ) -> Option<Arc<Self>> {
+        let key = (from, to.checked_sub(from)?, Arc::as_ptr(shadow));
+        let first = sorted.partition_point(|producer| producer.key() < key);
+        sorted
+            .get(first)
+            .filter(|producer| producer.key() == key)
+            .cloned()
     }
 }
 
@@ -63,55 +80,105 @@ impl Producer {
 /// independently of UAV write deduplication.
 pub(super) fn producers(
     runs: &[&HostList],
-    mirrors: Vec<Mirror>,
+    mut mirrors: Vec<Mirror>,
     picked: &[crate::picked::Range],
 ) -> Vec<Arc<Producer>> {
-    mirrors
-        .into_iter()
-        .filter(|mirror| certify_producer(runs, mirror, picked))
-        .map(|mirror| Arc::new(Producer(mirror)))
-        .collect()
-}
-
-fn certify_producer(runs: &[&HostList], mirror: &Mirror, picked: &[crate::picked::Range]) -> bool {
-    let site = mirror.site;
-    if !mirror.shadow.carded()
-        || fill_trace::registered(site.start, site.len) != Some(site)
-        || picked.iter().any(|&(_, at, len)| site.overlaps(at, len))
-    {
-        return false;
+    mirrors.retain(|mirror| {
+        let site = mirror.site;
+        mirror.shadow.carded() && fill_trace::registered(site.start, site.len) == Some(site)
+    });
+    if mirrors.is_empty() {
+        return Vec::new();
     }
-    let (mut gpu, mut placed) = (0, 0);
+
+    let mut targets = Vec::new();
+    super::join_ranges(
+        &mut targets,
+        mirrors.iter().map(|mirror| {
+            let site = mirror.site;
+            (site.start, site.start + site.len)
+        }),
+    );
+    let mut writes = ProducerWrites::default();
+    for &(_, at, len) in picked {
+        writes.push(&targets, at, len, None);
+    }
     for list in runs {
         for step in &list.deferred().copies {
             match step {
-                Step::GpuWrite(shadow, at, len, ordered) if site.overlaps(*at, *len) => {
-                    if !*ordered
-                        || *at != site.start
-                        || *len != site.len
-                        || !Arc::ptr_eq(shadow, &mirror.shadow)
-                    {
-                        return false;
-                    }
-                    gpu += 1;
+                Step::GpuWrite(shadow, at, len, ordered) => {
+                    let source = ordered.then_some((Arc::as_ptr(shadow), ProducerWrites::GPU));
+                    writes.push(&targets, *at, *len, source);
                 }
-                Step::Placed(p) if site.overlaps(p.dst, p.len) => {
-                    if p.dst != site.start
-                        || p.len != site.len
-                        || !p.upload_source()
-                        || !Arc::ptr_eq(&p.shadow, &mirror.shadow)
-                    {
-                        return false;
-                    }
-                    placed += 1;
+                Step::Placed(p) => {
+                    let source = p
+                        .upload_source()
+                        .then_some((Arc::as_ptr(&p.shadow), ProducerWrites::PLACED));
+                    writes.push(&targets, p.dst, p.len, source);
                 }
-                &Step::Copy(dst, _, len) if site.overlaps(dst, len) => return false,
-                Step::Run(_) => return false,
+                &Step::Copy(dst, _, len) => writes.push(&targets, dst, len, None),
+                Step::Run(_) => return Vec::new(),
                 _ => {}
             }
         }
     }
-    gpu == 1 && placed == 1
+    writes.sort();
+    let mut producers: Vec<_> = mirrors
+        .into_iter()
+        .filter(|mirror| writes.certifies(mirror.site, Arc::as_ptr(&mirror.shadow)))
+        .map(|mirror| Arc::new(Producer(mirror)))
+        .collect();
+    // Preserve the first mirror for duplicate keys.
+    producers.sort_by_key(|producer| producer.key());
+    producers
+}
+
+#[derive(Default)]
+struct ProducerWrites {
+    starts: Vec<usize>,
+    ends: Vec<usize>,
+    exact: HashMap<(usize, usize, *const Shadow), u8>,
+}
+
+impl ProducerWrites {
+    const GPU: u8 = 1;
+    const PLACED: u8 = 2;
+
+    fn push(
+        &mut self,
+        targets: &[(usize, usize)],
+        at: usize,
+        len: usize,
+        source: Option<(*const Shadow, u8)>,
+    ) {
+        let end = at.saturating_add(len);
+        if super::touches(targets, at, end) {
+            self.starts.push(at);
+            self.ends.push(end);
+            if let Some((shadow, kind)) = source {
+                *self.exact.entry((at, len, shadow)).or_default() |= kind;
+            }
+        }
+    }
+
+    fn sort(&mut self) {
+        self.starts.sort_unstable();
+        self.ends.sort_unstable();
+    }
+
+    /// Exactly two overlaps, one ordered write and one placed upload through
+    /// the mirror's shadow. A second write of either kind still blocks staging.
+    fn certifies(&self, site: StageSite, shadow: *const Shadow) -> bool {
+        let key = (site.start, site.len, shadow);
+        if self.exact.get(&key).copied() != Some(Self::GPU | Self::PLACED) {
+            return false;
+        }
+        let starts = self
+            .starts
+            .partition_point(|&at| at < site.start + site.len);
+        let ends = self.ends.partition_point(|&end| end <= site.start);
+        starts - ends == 2
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -158,7 +225,7 @@ impl Fallback {
         self,
         address: usize,
         size: usize,
-        producer_kind: &'static str,
+        producer_kind: impl FnOnce() -> &'static str,
         cause: Option<Self>,
     ) -> Self {
         static LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -170,7 +237,7 @@ impl Fallback {
                 address = format_args!("{address:#x}"),
                 size,
                 ?registered_size,
-                producer_kind,
+                producer_kind = producer_kind(),
                 cause = cause.map(|reason| Self::NAMES[reason as usize]),
                 "FILLSTAGE competing span"
             );
@@ -255,27 +322,65 @@ impl Candidate {
         }
 
         let submit = super::STARTED.load(Relaxed) + 1;
-        let queued = card_steps::writers(&line.line);
-        let writers = || line.landing.iter().chain(&queued);
+        // Observe every registered span, in fill order, even if another span
+        // fails. Repeated fills in one submission are one observation.
+        let registered: Vec<_> = blocked
+            .iter()
+            .map(|&(src, len)| {
+                let site = fill_trace::registered(src, len).ok_or(Fallback::Registration)?;
+                if !fill_trace::learn_stage(site, submit) {
+                    return Err(Fallback::Learning);
+                }
+                Ok(site)
+            })
+            .collect();
+        let mut by_start: Vec<_> = registered
+            .iter()
+            .enumerate()
+            .filter_map(|(i, site)| site.as_ref().ok().map(|site| (site.start, site.len, i)))
+            .collect();
+        by_start.sort_unstable();
+        let mut targets = Vec::new();
+        super::join_ranges(
+            &mut targets,
+            by_start.iter().map(|&(at, len, _)| (at, at + len)),
+        );
+        let mut relevant = vec![Vec::new(); registered.len()];
+        let queued;
+        if !targets.is_empty() {
+            queued =
+                card_steps::writers_in(&line.line, |from, to| super::touches(&targets, from, to));
+            for writer in line.landing.iter().chain(&queued) {
+                let (from, to) = writer.span();
+                let earliest = from.saturating_sub(MAX_FILL - 1);
+                let first = by_start.partition_point(|&(start, _, _)| start < earliest);
+                for &(start, len, i) in by_start[first..]
+                    .iter()
+                    .take_while(|&&(start, _, _)| start < to)
+                {
+                    if writer.overlaps(start, start + len) {
+                        relevant[i].push(writer);
+                    }
+                }
+            }
+        }
         let producer_kind = |src: usize, len: usize, default| {
-            writers()
-                .filter(|w| w.overlaps(src, src.saturating_add(len)))
+            let end = src.saturating_add(len);
+            let queued = card_steps::writers_in(&line.line, |from, to| {
+                src < end && from < to && from < end && src < to
+            });
+            line.landing
+                .iter()
+                .chain(&queued)
+                .filter(|w| w.overlaps(src, end))
                 .min_by_key(|w| w.fill_producer.is_some())
                 .map_or(default, card_steps::Writer::producer_kind)
         };
         let mut producers = Vec::with_capacity(blocked.len());
         let mut first_failure = None;
-        // Observe every registered span even if another span is already ineligible.
-        // Repeated fills in one submission are one observation.
-        for &(src, len) in &blocked {
-            let found = fill_trace::registered(src, len)
-                .ok_or(Fallback::Registration)
-                .and_then(|site| {
-                    if !fill_trace::learn_stage(site, submit) {
-                        return Err(Fallback::Learning);
-                    }
-                    latest(site, writers())?.ok_or(Fallback::Producer)
-                });
+        for ((&(src, len), registered), writers) in blocked.iter().zip(registered).zip(relevant) {
+            let found = registered
+                .and_then(|site| latest(site, writers.into_iter())?.ok_or(Fallback::Producer));
             match found {
                 Ok(producer) => producers.push(producer),
                 Err(cause) => {
@@ -290,7 +395,7 @@ impl Candidate {
                 Fallback::OtherLearnedFill.competing(
                     src,
                     len,
-                    producer_kind(src, len, "unknown"),
+                    || producer_kind(src, len, "unknown"),
                     Some(cause),
                 )
             });
@@ -302,12 +407,12 @@ impl Candidate {
             return Err(Fallback::OtherBlockedRead.competing(
                 at,
                 len,
-                producer_kind(at, len, kind),
+                || producer_kind(at, len, kind),
                 None,
             ));
         }
         if let Some((at, len)) = card_steps::copied_read_span(&card_steps::copies(&line), runs) {
-            return Err(Fallback::CopiedRead.competing(at, len, "card_copy", None));
+            return Err(Fallback::CopiedRead.competing(at, len, || "card_copy", None));
         }
         drop(line);
 
@@ -316,6 +421,8 @@ impl Candidate {
             .enumerate()
             .map(|(i, span)| (span, i))
             .collect();
+        let mut by_start: Vec<_> = producers.iter().map(|producer| &producer.0).collect();
+        by_start.sort_unstable_by_key(|mirror| mirror.site.start);
         let mut fills = Vec::new();
         let mut slots = HashMap::new();
         let mut destinations = Vec::new();
@@ -348,10 +455,8 @@ impl Candidate {
                         destinations.push((*dst, dst.saturating_add(*len), source.is_some()));
                     }
                 }
-                for producer in &producers {
-                    if let Some((reason, at, len, kind)) = interfering_step(&producer.0, step) {
-                        return Err(reason.competing(at, len, kind, None));
-                    }
+                if let Some((reason, at, len, kind)) = interfering_step(&by_start, step) {
+                    return Err(reason.competing(at, len, || kind, None));
                 }
             }
         }
@@ -423,7 +528,7 @@ impl Candidate {
                     Fallback::OtherLearnedFill.competing(
                         site.start,
                         site.len,
-                        "ordered_copy",
+                        || "ordered_copy",
                         Some(cause),
                     )
                 }
@@ -434,17 +539,12 @@ impl Candidate {
 }
 
 fn interfering_step(
-    mirror: &Mirror,
+    mirrors: &[&Mirror],
     step: &Step,
 ) -> Option<(Fallback, usize, usize, &'static str)> {
-    let site = mirror.site;
     let (reason, at, len, kind) = match *step {
-        Step::Fill(_, at, len, _) if (at, len) != (site.start, site.len) => {
-            (Fallback::DeferredFill, at, len, "fill")
-        }
-        Step::Refresh(ref other, at, len) if !Arc::ptr_eq(other, &mirror.shadow) => {
-            (Fallback::DeferredRefresh, at, len, "refresh")
-        }
+        Step::Fill(_, at, len, _) => (Fallback::DeferredFill, at, len, "fill"),
+        Step::Refresh(_, at, len) => (Fallback::DeferredRefresh, at, len, "refresh"),
         Step::Copy(dst, _, len) => (Fallback::DeferredCopy, dst, len, "cpu_copy"),
         Step::GpuWrite(_, at, len, ordered) => (
             Fallback::DeferredGpuWrite,
@@ -461,7 +561,24 @@ fn interfering_step(
         ),
         _ => return None,
     };
-    site.overlaps(at, len).then_some((reason, at, len, kind))
+    if len == 0 {
+        return None;
+    }
+    let earliest = at.saturating_sub(MAX_FILL - 1);
+    let first = mirrors.partition_point(|mirror| mirror.site.start < earliest);
+    mirrors[first..]
+        .iter()
+        .take_while(|mirror| mirror.site.start < at.saturating_add(len))
+        .any(|mirror| {
+            let site = mirror.site;
+            site.overlaps(at, len)
+                && match step {
+                    Step::Fill(..) => (at, len) != (site.start, site.len),
+                    Step::Refresh(other, ..) => !Arc::ptr_eq(other, &mirror.shadow),
+                    _ => true,
+                }
+        })
+        .then_some((reason, at, len, kind))
 }
 
 fn disjoint_destinations(destinations: &mut [(usize, usize, bool)]) -> bool {
@@ -618,6 +735,73 @@ pub(crate) fn live_fields(frames: usize) -> String {
 mod fill_stage_tests {
     use super::*;
     use fill_trace::SIZE;
+
+    #[test]
+    fn indexed_producer_writes_match_the_scan() {
+        let shadow = std::ptr::without_provenance::<Shadow>(1);
+        let other = std::ptr::without_provenance::<Shadow>(2);
+        let site = StageSite {
+            start: 128,
+            len: 128,
+            generation: 7,
+        };
+        let mut random = 17u64;
+        let mut next = || {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random as usize
+        };
+        for tick in 0..2_000 {
+            let mut spans = vec![
+                (site.start, site.len, Some((shadow, ProducerWrites::GPU))),
+                (site.start, site.len, Some((shadow, ProducerWrites::PLACED))),
+            ];
+            if tick % 4 == 0 {
+                spans.swap_remove(next() % 2);
+            }
+            for _ in 0..next() % 7 {
+                let at = [0, 127, 128, 129, 255, 256, usize::MAX - 1][next() % 7];
+                let len = [0, 1, 128, usize::MAX][next() % 4];
+                let kind = [
+                    None,
+                    Some((shadow, ProducerWrites::GPU)),
+                    Some((other, ProducerWrites::PLACED)),
+                ][next() % 3];
+                spans.push((at, len, kind));
+            }
+            let (mut gpu, mut placed) = (0, 0);
+            let valid = spans.iter().all(|&(at, len, source)| {
+                if !site.overlaps(at, len) {
+                    return true;
+                }
+                if (at, len) != (site.start, site.len) {
+                    return false;
+                }
+                match source {
+                    Some((s, ProducerWrites::GPU)) if s == shadow => gpu += 1,
+                    Some((s, ProducerWrites::PLACED)) if s == shadow => placed += 1,
+                    _ => return false,
+                }
+                true
+            });
+            let mut writes = ProducerWrites::default();
+            for (at, len, kind) in spans {
+                writes.push(
+                    &[(site.start, site.start + site.len), (300, 500)],
+                    at,
+                    len,
+                    kind,
+                );
+            }
+            writes.sort();
+            assert_eq!(
+                writes.certifies(site, shadow),
+                valid && gpu == 1 && placed == 1,
+                "tick {tick}"
+            );
+        }
+    }
 
     #[test]
     fn unproven_queued_or_landing_writer_blocks_the_stage() {
