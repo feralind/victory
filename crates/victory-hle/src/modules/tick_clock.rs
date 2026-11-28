@@ -13,6 +13,8 @@
 //! ask within a tick reads the tick's start: the frame changes on its tick.
 //! Between ticks the clock stands still (at most one interval, 16.7 ms).
 
+use std::sync::atomic::{AtomicI64, Ordering};
+
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
 /// The DLLs that get the clock (`VICTORY_BINK_TICK_CLOCK=0`: none).
@@ -20,6 +22,11 @@ pub fn wanted(dll: &str) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BINK_TICK_CLOCK").is_none_or(|v| v != "0"))
         && dll.eq_ignore_ascii_case("Bink2Scarlett.dll")
+}
+
+/// Bink's RAD timer compares elapsed counter values as unsigned integers.
+fn monotonic_count(last: &AtomicI64, count: i64) -> i64 {
+    last.fetch_max(count, Ordering::Relaxed).max(count)
 }
 
 /// `QueryPerformanceCounter` for those DLLs: the count at the current
@@ -36,6 +43,26 @@ pub unsafe extern "system" fn query_performance_counter(out: *mut i64) -> i32 {
     let count = match victory_gpu::frame::since_tick() {
         Some(since) => now - counts(since),
         None => now,
+    };
+    static MONOTONIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let count = if *MONOTONIC.get_or_init(|| {
+        std::env::var_os("VICTORY_BINK_MONOTONIC_QPC").is_some_and(|v| v == "1")
+    }) {
+        // The phase is sampled after QPC and may include a variable delay
+        // (including the frame-clock lock). Subtracting it can move the
+        // reconstructed tick start backward. A sample before the base
+        // counter underflows Bink's unsigned elapsed timer.
+        static LAST: AtomicI64 = AtomicI64::new(0);
+        let published = monotonic_count(&LAST, count);
+        if published > count {
+            static REPORTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            REPORTED.get_or_init(|| {
+                tracing::info!(count, published, "clamped a backward Bink QPC sample");
+            });
+        }
+        published
+    } else {
+        count
     };
     if !out.is_null() {
         // SAFETY: the caller's out pointer.
@@ -76,6 +103,17 @@ mod tests {
         unsafe { QueryPerformanceCounter(&mut plain) };
         assert!(ticked <= plain && ticked > 0);
         assert_eq!(counts(std::time::Duration::ZERO), 0);
+    }
+
+    #[test]
+    fn a_later_phase_sample_cannot_put_bink_before_its_counter_base() {
+        let last = AtomicI64::new(0);
+        let base = monotonic_count(&last, 9_999_996);
+        // Both reconstructions belong to the same tick, but the second
+        // phase sample was delayed longer after reading QPC.
+        let same_tick = monotonic_count(&last, 9_999_982);
+        assert_eq!((same_tick as u64).wrapping_sub(base as u64), 0);
+        assert_eq!(monotonic_count(&last, 10_166_666), 10_166_666);
     }
 
     /// What the title's most frequent system calls cost here (run by hand,
