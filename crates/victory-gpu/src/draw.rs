@@ -737,10 +737,10 @@ pub(crate) static HEAP_VIEWS_ELSEWHERE: AtomicU64 = AtomicU64::new(0);
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
-/// Of the passes, nanoseconds since the last frame line: looking at slots,
-/// the spans and refreshes of their copies, the texture side.
+/// Nanoseconds since the last frame line: slot lookup, spans and refreshes,
+/// textures, the span merge and rebuild alone, and the hole sweep alone.
 #[cfg(feature = "diagnostics")]
-pub(crate) static HEAP_SPLIT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+pub(crate) static HEAP_SPLIT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Passes after which every buffer slot of the heap was looked at again.
 const HEAP_ROUND: u64 = 16;
@@ -758,10 +758,24 @@ fn heap_spread() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SPREAD").is_none_or(|v| v != "0"))
 }
 
-/// The host copy and range the buffer view of each of a heap's slots reads
-/// ([`State::heap_buffers`]), by slot.
-#[derive(Default)]
-struct HeapRanges<T>(Vec<Option<(T, u64, u64)>>);
+const HEAP_PARTS: usize = HEAP_ROUND as usize;
+
+/// Keep each revalidation part together in memory and rebuild dirty parts
+/// on the heap pass's view workers.
+pub(crate) fn heap_part_spans() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_PART_SPANS").is_some_and(|v| v == "1"))
+}
+
+type HeapRange<T> = (T, u64, u64);
+type SlotRanges<T> = Vec<Option<HeapRange<T>>>;
+type CopySpans<T> = crate::host::ByCopy<HeapRange<std::sync::Arc<T>>>;
+
+/// The host copy and range of a buffer view, by title slot.
+enum HeapRanges<T> {
+    Slots(SlotRanges<T>),
+    Parts(Box<[SlotRanges<T>; HEAP_PARTS]>),
+}
 
 /// Whether the heap buffer pass runs once a frame for each view heap a list
 /// binds, not once for all of them, and a list holds each heap's table of
@@ -775,51 +789,59 @@ fn sweep_per_heap() -> bool {
 /// What the heap buffer pass keeps of a view heap, on the heap
 /// ([`crate::descriptor::host::HostHeap`]), so that a heap made where one was
 /// let go starts afresh (codec-d/cool_fox c64fc9b4).
-pub(crate) struct BufferSweep {
+pub(crate) struct BufferSweep<T = crate::shadow::Shadow> {
     passes: u64,
-    ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
-    // Per-part (`slot % HEAP_ROUND`) cached spans and view counts, so each
-    // frame does not rescan every slot in `ranges`.
-    part_spans: [crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>; HEAP_ROUND as usize],
-    part_views: [u32; HEAP_ROUND as usize],
+    ranges: HeapRanges<std::sync::Arc<T>>,
+    // Per-part (slot % HEAP_PARTS) cached spans and view counts, so each
+    // frame does not rescan every slot in ranges.
+    part_spans: [CopySpans<T>; HEAP_PARTS],
+    part_views: [u32; HEAP_PARTS],
     dirty_parts: u16,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
 }
 
-impl Default for BufferSweep {
+impl<T: Send + Sync> Default for BufferSweep<T> {
     fn default() -> Self {
+        Self::new(heap_part_spans())
+    }
+}
+
+impl<T: Send + Sync> BufferSweep<T> {
+    fn new(compact: bool) -> Self {
         Self {
             passes: 0,
-            ranges: HeapRanges(Vec::new()),
+            ranges: if compact {
+                HeapRanges::Parts(Box::new(std::array::from_fn(|_| Vec::new())))
+            } else {
+                HeapRanges::Slots(Vec::new())
+            },
             part_spans: std::array::from_fn(|_| Default::default()),
-            part_views: [0; HEAP_ROUND as usize],
+            part_views: [0; HEAP_PARTS],
             dirty_parts: 0,
             unwatched: Default::default(),
         }
     }
-}
 
-impl BufferSweep {
     fn clear_all(&mut self) {
-        self.ranges.0.clear();
+        self.ranges.clear();
         for spans in &mut self.part_spans {
             spans.clear();
         }
-        self.part_views = [0; HEAP_ROUND as usize];
+        self.part_views = [0; HEAP_PARTS];
         self.dirty_parts = 0;
     }
 
     fn forget_part(&mut self, part: u32) {
-        self.ranges.forget_part(part, HEAP_ROUND as u32);
         let p = part as usize;
+        self.ranges.forget_part(p);
         self.part_spans[p].clear();
         self.part_views[p] = 0;
         self.dirty_parts &= !(1u16 << p);
     }
 
-    fn set(&mut self, slot: u32, range: Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>) {
-        let p = (slot as usize) % (HEAP_ROUND as usize);
+    fn set(&mut self, slot: u32, range: Option<HeapRange<std::sync::Arc<T>>>) {
+        let p = slot as usize % HEAP_PARTS;
         let old = self.ranges.replace(slot, range.clone());
         match (&old, &range) {
             (None, Some(_)) => self.part_views[p] += 1,
@@ -857,25 +879,36 @@ impl BufferSweep {
         }
     }
 
-    fn spans(&mut self) -> (crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>, u32) {
-        let mut dirty = self.dirty_parts;
-        self.dirty_parts = 0;
-        while dirty != 0 {
-            let p = dirty.trailing_zeros() as usize;
-            dirty &= dirty - 1;
-            let part = &mut self.part_spans[p];
-            part.clear();
-            let mut count = 0u32;
-            for (shadow, from, to) in self.ranges.part_ranges(p as u32, HEAP_ROUND as u32) {
-                count += 1;
-                let key = std::sync::Arc::as_ptr(shadow) as usize;
-                let span = part.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
-                span.1 = span.1.min(*from);
-                span.2 = span.2.max(*to);
+    fn spans(&mut self) -> (CopySpans<T>, u32) {
+        let mut dirty = std::mem::take(&mut self.dirty_parts);
+        if matches!(&self.ranges, HeapRanges::Parts(_)) && dirty.count_ones() > 1 {
+            // Only the per-part summaries are mutable in this batch. Each
+            // part has one job, and no slot or descriptor is read afresh here.
+            let mut jobs = Vec::with_capacity(dirty.count_ones() as usize);
+            while dirty != 0 {
+                let p = dirty.trailing_zeros() as usize;
+                dirty &= dirty - 1;
+                jobs.push((p, std::sync::Mutex::new((std::mem::take(&mut self.part_spans[p]), 0))));
             }
-            self.part_views[p] = count;
+            let ranges = &self.ranges;
+            crate::land::each_view(false, jobs.len(), &|n| {
+                let (p, result) = &jobs[n];
+                let mut result = result.lock().unwrap_or_else(|e| e.into_inner());
+                result.1 = ranges.rebuild_part(*p, &mut result.0);
+            });
+            for (p, result) in jobs {
+                let (spans, views) = result.into_inner().unwrap_or_else(|e| e.into_inner());
+                self.part_spans[p] = spans;
+                self.part_views[p] = views;
+            }
+        } else {
+            while dirty != 0 {
+                let p = dirty.trailing_zeros() as usize;
+                dirty &= dirty - 1;
+                self.part_views[p] = self.ranges.rebuild_part(p, &mut self.part_spans[p]);
+            }
         }
-        let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
+        let mut spans: CopySpans<T> = Default::default();
         for part in &self.part_spans {
             for (&key, (shadow, from, to)) in part {
                 let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
@@ -890,47 +923,79 @@ impl BufferSweep {
 
 impl<T> HeapRanges<T> {
     #[cfg(test)]
-    fn set(&mut self, slot: u32, range: Option<(T, u64, u64)>) {
+    fn set(&mut self, slot: u32, range: Option<HeapRange<T>>) {
         let _ = self.replace(slot, range);
     }
 
-    fn replace(&mut self, slot: u32, range: Option<(T, u64, u64)>) -> Option<(T, u64, u64)> {
+    fn replace(&mut self, slot: u32, range: Option<HeapRange<T>>) -> Option<HeapRange<T>> {
         let slot = slot as usize;
-        if range.is_none() && slot >= self.0.len() {
+        let (slots, slot) = match self {
+            Self::Slots(slots) => (slots, slot),
+            Self::Parts(parts) => (&mut parts[slot % HEAP_PARTS], slot / HEAP_PARTS),
+        };
+        if range.is_none() && slot >= slots.len() {
             return None;
         }
-        if slot >= self.0.len() {
-            self.0.resize_with(slot + 1, || None);
+        if slot >= slots.len() {
+            slots.resize_with(slot + 1, || None);
         }
-        std::mem::replace(&mut self.0[slot], range)
+        std::mem::replace(&mut slots[slot], range)
     }
 
-    /// Forgets the slots of one of `parts` parts
-    /// (`HostHeap::buffer_slots_of`).
-    fn forget_part(&mut self, part: u32, parts: u32) {
-        self.0.iter_mut().skip(part as usize).step_by(parts as usize).for_each(|r| *r = None);
+    fn clear(&mut self) {
+        match self {
+            Self::Slots(slots) => slots.clear(),
+            Self::Parts(parts) => parts.iter_mut().for_each(Vec::clear),
+        }
     }
 
-    fn part_ranges(&self, part: u32, parts: u32) -> impl Iterator<Item = &(T, u64, u64)> {
-        self.0.iter().skip(part as usize).step_by(parts as usize).flatten()
+    /// Forgets the slots of one revalidation part.
+    fn forget_part(&mut self, part: usize) {
+        match self {
+            Self::Slots(slots) => slots.iter_mut().skip(part).step_by(HEAP_PARTS).for_each(|r| *r = None),
+            Self::Parts(parts) => parts[part].clear(),
+        }
     }
 
     #[cfg(test)]
-    fn ranges(&self) -> impl Iterator<Item = &(T, u64, u64)> {
-        self.0.iter().flatten()
+    fn ranges(&self) -> impl Iterator<Item = &HeapRange<T>> {
+        let parts = match self {
+            Self::Slots(slots) => std::slice::from_ref(slots),
+            Self::Parts(parts) => parts.as_slice(),
+        };
+        parts.iter().flatten().flatten()
+    }
+}
+
+impl<T> HeapRanges<std::sync::Arc<T>> {
+    fn rebuild_part(&self, part: usize, spans: &mut CopySpans<T>) -> u32 {
+        spans.clear();
+        let mut count = 0;
+        let mut add = |(shadow, from, to): &HeapRange<std::sync::Arc<T>>| {
+            count += 1;
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
+            span.1 = span.1.min(*from);
+            span.2 = span.2.max(*to);
+        };
+        match self {
+            Self::Slots(slots) => slots.iter().skip(part).step_by(HEAP_PARTS).flatten().for_each(&mut add),
+            Self::Parts(parts) => parts[part].iter().flatten().for_each(&mut add),
+        }
+        count
     }
 }
 
 #[cfg(test)]
 mod heap_range_tests {
-    use super::{HEAP_ROUND, HeapRanges};
+    use super::{BufferSweep, HEAP_PARTS, HEAP_ROUND, HeapRanges};
 
     /// Round by round every slot is looked at again once, whatever was
     /// written between, and what a slot holds is what was found last.
     #[test]
     fn every_slot_is_looked_at_again_in_a_round() {
         const SLOTS: u32 = 1000;
-        let mut ranges = HeapRanges(Vec::new());
+        let mut ranges = HeapRanges::Slots(Vec::new());
         ranges.set(7, None);
         assert_eq!(ranges.ranges().count(), 0);
         for slot in (0..SLOTS).step_by(3) {
@@ -939,16 +1004,73 @@ mod heap_range_tests {
         let parts = HEAP_ROUND as u32;
         for pass in 1..=HEAP_ROUND {
             let part = (pass % HEAP_ROUND) as u32;
-            ranges.forget_part(part, parts);
+            ranges.forget_part(part as usize);
             for slot in (0..SLOTS).step_by(3).filter(|slot| slot % parts == part) {
-                assert!(ranges.0[slot as usize].is_none(), "slot {slot} not forgotten");
-                ranges.set(slot, Some(((), pass, pass)));
+                assert!(ranges.replace(slot, Some(((), pass, pass))).is_none(), "slot {slot} not forgotten");
             }
             assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize);
         }
         assert!(ranges.ranges().all(|r| r.1 != 0), "a slot not looked at in a round");
         ranges.set(3, None);
         assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize - 1);
+    }
+
+    #[test]
+    fn part_layout_and_parallel_rebuild_match_the_serial_sweep() {
+        use std::sync::Arc;
+
+        let first = Arc::new(0);
+        let second = Arc::new(0);
+        let mut sweeps = [BufferSweep::new(false), BufferSweep::new(true)];
+        let compare = |[serial, compact]: &mut [BufferSweep<i32>; 2]| {
+            let (expected, count) = serial.spans();
+            let (actual, actual_count) = compact.spans();
+            assert_eq!(compact.part_views, serial.part_views);
+            assert_eq!(actual_count, count);
+            assert_eq!(actual.len(), expected.len());
+            assert!(actual.keys().eq(expected.keys()));
+            for (key, (copy, from, to)) in expected {
+                let (actual_copy, actual_from, actual_to) = &actual[&key];
+                assert!(Arc::ptr_eq(&copy, actual_copy));
+                assert_eq!((from, to), (*actual_from, *actual_to));
+            }
+        };
+        for sweep in &mut sweeps {
+            for part in 0..HEAP_PARTS as u32 {
+                sweep.set(part, Some((first.clone(), 10, 40)));
+                sweep.set(HEAP_PARTS as u32 + part, Some((first.clone(), 20, 30)));
+            }
+            // The same addresses can belong to different copies.
+            sweep.set(70000, Some((second.clone(), 10, 40)));
+        }
+        compare(&mut sweeps);
+
+        for sweep in &mut sweeps {
+            sweep.set(HEAP_PARTS as u32, Some((first.clone(), 5, 45))); // extend from an interior range
+            sweep.set(1, Some((first.clone(), 12, 18))); // shrink a boundary in another part
+            sweep.set(2, None); // remove the boundary in yet another part
+            sweep.set(3, Some((second.clone(), 50, 60))); // replace the copy
+        }
+        assert!(sweeps[0].dirty_parts.count_ones() > 1);
+        compare(&mut sweeps);
+        compare(&mut sweeps); // clean caches
+
+        for part in 0..HEAP_PARTS as u32 {
+            for sweep in &mut sweeps {
+                sweep.forget_part(part);
+                sweep.set(part, Some((first.clone(), 10, 40)));
+            }
+            compare(&mut sweeps);
+        }
+        for sweep in &mut sweeps {
+            sweep.set(0, None); // a single dirty part
+        }
+        compare(&mut sweeps);
+        for sweep in &mut sweeps {
+            sweep.clear_all();
+        }
+        compare(&mut sweeps);
+        assert_eq!(sweeps[1].spans().1, 0);
     }
 
     /// The spans of 4,400 copies from the ranges of 72,000 slots, as a pass
@@ -960,7 +1082,7 @@ mod heap_range_tests {
         use std::collections::HashMap;
         use std::sync::Arc;
         let copies: Vec<Arc<u64>> = (0..4400).map(Arc::new).collect();
-        let (mut table, mut slots) = (HashMap::new(), HeapRanges(Vec::new()));
+        let (mut table, mut slots) = (HashMap::new(), HeapRanges::Slots(Vec::new()));
         for slot in 0..72_000u32 {
             let copy = &copies[slot as usize * 7919 % 4400];
             table.insert(slot, (copy.clone(), u64::from(slot), u64::from(slot) + 64));
@@ -1290,6 +1412,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // Per host copy, the span its picked views cover (merged from the cached
     // per-part spans rather than rescanning every slot in `ranges`).
     let (spans, views) = kept.spans();
+    #[cfg(feature = "diagnostics")]
+    HEAP_SPLIT[3].fetch_add(looked.elapsed().as_nanos() as u64, Ordering::Relaxed);
     let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
@@ -1323,8 +1447,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let refreshed = std::time::Instant::now();
     crate::watch::look_at_holes();
     #[cfg(feature = "diagnostics")]
-    for (sum, time) in HEAP_SPLIT.iter().zip([looked - started, refreshed - looked]) {
-        sum.fetch_add(time.as_nanos() as u64, Ordering::Relaxed);
+    for (i, time) in [(0, looked - started), (1, refreshed - looked), (4, refreshed.elapsed())] {
+        HEAP_SPLIT[i].fetch_add(time.as_nanos() as u64, Ordering::Relaxed);
     }
     static LOGGED: AtomicU64 = AtomicU64::new(0);
     // The first pass and every growth of the set by half.

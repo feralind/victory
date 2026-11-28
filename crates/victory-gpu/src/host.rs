@@ -8799,11 +8799,15 @@ fn split_line(frames: f64) {
     );
     tracing::info!(
         "the pass over the heap's views per frame: {:.1} ms looking at slots, {:.1} their copies' spans and refreshes, {:.1} textures; the \
-         first two beside the recording (VICTORY_HEAP_PASS_ASIDE), {:.1} ms waited for at the lists' close",
+         first two beside the recording (VICTORY_HEAP_PASS_ASIDE), {:.1} ms waited for at the lists' close; \
+         {:.2} ms building spans (VICTORY_HEAP_PART_SPANS is {}), {:.2} ms looking at holes",
         h[0],
         h[1],
         h[2],
         aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
+        h[3],
+        if crate::draw::heap_part_spans() { "on" } else { "off" },
+        h[4],
     );
 }
 
