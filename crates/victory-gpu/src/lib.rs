@@ -169,6 +169,7 @@ pub use texture::{completed_writes as texture_completed_writes, dstorage_write_c
 #[cfg(windows)]
 pub use watch::{
     view_watch, kernel_writing, title_memory_allocated, title_memory_freed, title_memory_unguarded, title_placeholder_released, title_placeholder_reserved, title_memory_reading, title_memory_remapped,
+    title_memory_forget_unwatched, title_memory_unwatched,
     title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
     writing as kernel_will_write,
 };

@@ -791,6 +791,21 @@ fn spread_each<T: Send>(n: usize, each: impl Fn(usize) -> T + Sync) -> Vec<T> {
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    if placeholder_list()
+        && overlaps_unwatched(
+            &UNWATCHED.read().unwrap_or_else(|e| e.into_inner()),
+            first * PAGE,
+            last.saturating_mul(PAGE),
+        )
+    {
+        #[cfg(feature = "diagnostics")]
+        tally(13, 1);
+        return None;
+    }
+    query_write_watch(first, last)
+}
+
+fn query_write_watch(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     FOUND.with(|found| {
@@ -1030,7 +1045,7 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     }
     for (a, w) in spread_each(runs.len(), |r| {
         let (mut a, mut w) = (Vec::new(), Vec::new());
-        ask_run(&pieces[runs[r].clone()], &mut a, &mut w);
+        ask_run(&pieces[runs[r].clone()], &mut a, &mut w, &mut kernel_written);
         (a, w)
     }) {
         asked.extend(a);
@@ -1486,22 +1501,27 @@ fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
 
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
 /// fails, as a run across two reservations or into memory that is not
-/// write-watched does. A piece alone is left to [`writes`]. Adds what was
-/// asked to `asked` and the pages found written to `written`.
-fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>) {
+/// write-watched does. A predicted refusal follows the same splits as a
+/// kernel refusal. A piece alone is left to the rest pass or to writes.
+fn ask_run(
+    pieces: &[(usize, usize)],
+    asked: &mut Vec<(usize, usize)>,
+    written: &mut Vec<(usize, u16)>,
+    query: &mut impl FnMut(usize, usize) -> Option<Vec<(usize, u16)>>,
+) {
     if pieces.len() < 2 {
         return;
     }
     let first = pieces[0].0;
     let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
-    if let Some(pages) = kernel_written(first, last) {
+    if let Some(pages) = query(first, last) {
         written.extend(pages);
         asked.push((first, last));
         return;
     }
     let (a, b) = pieces.split_at(pieces.len() / 2);
-    ask_run(a, asked, written);
-    ask_run(b, asked, written);
+    ask_run(a, asked, written, query);
+    ask_run(b, asked, written, query);
 }
 
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
@@ -2414,6 +2434,50 @@ fn known_holes() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_KNOWN_HOLES").is_none_or(|v| v != "0") && light())
 }
 
+/// Native Windows reservations without MEM_WRITE_WATCH, including
+/// placeholder holes and the section views that replace them. Separate
+/// from the guard's hole list, which also describes views on Wine.
+static UNWATCHED: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
+
+fn placeholder_list() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // Patched Wine can watch views and answer queries across their holes.
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACEHOLDER_LIST") && !crate::shadow::on_wine())
+}
+
+fn overlaps_unwatched(spans: &BTreeMap<usize, usize>, at: usize, end: usize) -> bool {
+    at < end && spans.range(..end).next_back().is_some_and(|(_, &last)| last > at)
+}
+
+/// Drop whole entries: a length from VirtualQuery can describe just the
+/// first protection region of a released private allocation.
+fn forget_unwatched(spans: &mut BTreeMap<usize, usize>, at: usize, end: usize) {
+    while let Some((&start, &last)) = spans.range(..end).next_back() {
+        if last <= at {
+            break;
+        }
+        spans.remove(&start);
+    }
+}
+
+/// A new reservation that cannot acquire a native write watch in place.
+pub fn title_memory_unwatched(at: usize, len: usize) {
+    if len != 0 && placeholder_list() {
+        let mut spans = UNWATCHED.write().unwrap_or_else(|e| e.into_inner());
+        let end = at.saturating_add(len);
+        forget_unwatched(&mut spans, at, end);
+        spans.insert(at, end);
+    }
+}
+
+/// Before a release or replacement lets the address become watched.
+pub fn title_memory_forget_unwatched(at: usize, len: usize) {
+    if placeholder_list() {
+        let mut spans = UNWATCHED.write().unwrap_or_else(|e| e.into_inner());
+        forget_unwatched(&mut spans, at, at.saturating_add(len.max(1)));
+    }
+}
+
 /// Placeholder reservations the runtime made (`xmem`), start to end, until
 /// it released them: [`title_placeholder_reserved`],
 /// [`title_placeholder_released`].
@@ -2432,6 +2496,7 @@ pub fn title_placeholder_reserved(at: usize, len: usize) {
 /// The runtime released `[at, at + len)` for good (not kept as a
 /// placeholder): what of it was a placeholder is not any more.
 pub fn title_placeholder_released(at: usize, len: usize) {
+    title_memory_forget_unwatched(at, len);
     let end = at.saturating_add(len);
     let mut p = PLACEHOLDERS.write().unwrap_or_else(|e| e.into_inner());
     let touched: Vec<(usize, usize)> = p.range(..end).filter(|&(_, &e)| e > at).map(|(&s, &e)| (s, e)).collect();
@@ -2644,9 +2709,9 @@ fn published(start: usize, end: usize) -> bool {
 /// opened by ourselves; nanoseconds waiting for the guards' lock and
 /// nanoseconds of changing protections (all threads); questions to Windows
 /// about holes; kernel askings refused; nanoseconds in kernel askings; the
-/// 4 KiB pages they found written.
+/// 4 KiB pages they found written; refusals predicted from unwatched spans.
 #[cfg(feature = "diagnostics")]
-static ASKS: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+static ASKS: [std::sync::atomic::AtomicU64; 14] = [const { std::sync::atomic::AtomicU64::new(0) }; 14];
 
 #[cfg(feature = "diagnostics")]
 fn tally(what: usize, n: u64) {
@@ -2655,7 +2720,7 @@ fn tally(what: usize, n: u64) {
 
 /// [`ASKS`], taken.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn asks() -> [u64; 13] {
+pub(crate) fn asks() -> [u64; 14] {
     std::array::from_fn(|i| ASKS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -4701,6 +4766,173 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+
+    #[test]
+    fn placeholder_list_uses_half_open_spans_and_forgets_overlaps() {
+        let mut spans = BTreeMap::from([(10, 20), (25, 30), (30, 40)]);
+        assert!(!overlaps_unwatched(&spans, 0, 10));
+        assert!(!overlaps_unwatched(&spans, 20, 25));
+        assert!(!overlaps_unwatched(&spans, 19, 19));
+        assert!(overlaps_unwatched(&spans, 19, 20));
+        assert!(overlaps_unwatched(&spans, 20, 26));
+        // The released length may describe only the first protection region.
+        forget_unwatched(&mut spans, 10, 11);
+        assert_eq!(spans, BTreeMap::from([(25, 30), (30, 40)]));
+        forget_unwatched(&mut spans, 28, 32);
+        assert!(spans.is_empty());
+    }
+
+    #[test]
+    fn placeholder_list_matches_randomized_hull_splitting() {
+        let mut state = 0x10c0ffeeu32;
+        let mut next = |n: usize| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 16) as usize % n
+        };
+        let mut saved = 0;
+        for _ in 0..2048 {
+            const N: usize = 96;
+            let mut reservation = [0; N];
+            let mut spans = BTreeMap::new();
+            let mut start = 0;
+            while start < N {
+                let end = (start + 1 + next(24)).min(N);
+                if next(3) == 0 {
+                    // Leave some unwatched reservations unclassified.
+                    if next(2) == 0 {
+                        spans.insert(start * PAGE, end * PAGE);
+                    }
+                } else {
+                    reservation[start..end].fill(start + 1);
+                }
+                start = end;
+            }
+            let mut pieces = (0..2 + next(32))
+                .map(|_| {
+                    let start = next(N);
+                    (start, (start + 1 + next(8)).min(N))
+                })
+                .collect::<Vec<_>>();
+            pieces.sort_unstable();
+            let initial: Vec<u16> = (0..N).map(|_| next(16) as u16).collect();
+            let run = |predict: bool| {
+                let mut dirty = initial.clone();
+                let mut successful = Vec::new();
+                let mut calls = 0;
+                let mut query = |first: usize, last: usize| {
+                    if predict && overlaps_unwatched(&spans, first * PAGE, last * PAGE) {
+                        return None;
+                    }
+                    calls += 1;
+                    let id = reservation[first];
+                    if id == 0 || reservation[first..last].iter().any(|&other| other != id) {
+                        return None;
+                    }
+                    successful.push((first, last));
+                    Some((first..last).filter_map(|p| {
+                        let parts = std::mem::take(&mut dirty[p]);
+                        (parts != 0).then_some((p, parts))
+                    }).collect())
+                };
+                let (mut ahead, mut written) = (Vec::new(), Vec::new());
+                ask_run(&pieces, &mut ahead, &mut written, &mut query);
+                let mut held = Ahead::new();
+                held.set(ahead.clone());
+                let mut rest = Vec::new();
+                for &(first, last) in &pieces {
+                    if !held.holds(first, last) && !rest.iter().any(|&(a, b)| a <= first && last <= b) {
+                        rest.push((first, last));
+                    }
+                }
+                for (first, last) in rest {
+                    if let Some(pages) = query(first, last) {
+                        written.extend(pages);
+                    }
+                }
+                ((ahead, successful, written, dirty), calls)
+            };
+            let (baseline, before) = run(false);
+            let (predicted, after) = run(true);
+            assert_eq!(baseline, predicted, "{pieces:?} {spans:?}");
+            assert!(after <= before);
+            saved += before - after;
+        }
+        assert!(saved > 2048);
+    }
+
+    #[test]
+    fn placeholder_list_preserves_native_write_watch_resets() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER,
+            MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile2, VirtualAlloc2,
+        };
+        if crate::shadow::on_wine() {
+            return;
+        }
+        // SAFETY: every mapping, store, and release is inside our reservation.
+        unsafe {
+            let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+            let allocate = |at: usize, n: usize, kind, protection| {
+                VirtualAlloc2(process, at as *const _, n * PAGE, kind, protection, std::ptr::null_mut(), 0) as usize
+            };
+            let base = allocate(0, 8, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS);
+            assert_ne!(base, 0);
+            for i in [0, 2, 4] {
+                assert_ne!(VirtualFree((base + i * PAGE) as *mut _, 2 * PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), 0);
+            }
+            let watched = MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER | MEM_WRITE_WATCH;
+            let (hole, mapped, right) = (base + 2 * PAGE, base + 4 * PAGE, base + 6 * PAGE);
+            assert_eq!(allocate(base, 2, watched, PAGE_READWRITE), base);
+            assert_eq!(allocate(right, 2, watched, PAGE_READWRITE), right);
+
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, (2 * PAGE) as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let view = MapViewOfFile3(section, process, mapped as *const _, 0, 2 * PAGE, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, std::ptr::null_mut(), 0);
+            assert_eq!(view.Value as usize, mapped);
+            title_memory_unwatched(hole, 4 * PAGE);
+            assert_eq!(
+                overlaps_unwatched(&UNWATCHED.read().unwrap(), hole, right),
+                placeholder_list(),
+            );
+
+            let first = base / PAGE;
+            let pieces: Vec<_> = (first..first + 8).map(|p| (p, p + 1)).collect();
+            let dirty = || {
+                ((base + KERNEL_PAGE) as *mut u8).write_volatile(7);
+                ((right + 2 * KERNEL_PAGE) as *mut u8).write_volatile(9);
+            };
+            dirty();
+            assert_eq!(query_write_watch(first, first + 8), None);
+            assert_eq!(query_write_watch(hole / PAGE, hole / PAGE + 2), None);
+            assert_eq!(query_write_watch(mapped / PAGE, mapped / PAGE + 2), None);
+            let (mut asked, mut written) = (Vec::new(), Vec::new());
+            ask_run(&pieces, &mut asked, &mut written, &mut query_write_watch);
+            assert_eq!(asked, [(first, first + 2), (first + 6, first + 8)]);
+            assert_eq!(written, [(first, 1 << 1), (first + 6, 1 << 2)]);
+            dirty();
+            let (mut ahead, mut pages) = (Vec::new(), Vec::new());
+            ask_run(&pieces, &mut ahead, &mut pages, &mut kernel_written);
+            assert_eq!((ahead, pages), (asked, written));
+            assert_eq!(query_write_watch(first, first + 2), Some(Vec::new()));
+            assert_eq!(query_write_watch(first + 6, first + 8), Some(Vec::new()));
+
+            // A real replacement can create a write watch at the old address.
+            title_memory_forget_unwatched(hole, 2 * PAGE);
+            assert_eq!(allocate(hole, 2, watched, PAGE_READWRITE), hole);
+            (hole as *mut u8).write_volatile(5);
+            assert_eq!(kernel_written(hole / PAGE, hole / PAGE + 2), Some(vec![(hole / PAGE, 1)]));
+            // Adjacent write-watched reservations still require a split.
+            assert_eq!(kernel_written(first, first + 4), None);
+
+            assert_ne!(UnmapViewOfFile2(process, view, MEM_PRESERVE_PLACEHOLDER), 0);
+            assert_ne!(CloseHandle(section), 0);
+            for at in [base, hole, mapped, right] {
+                assert_ne!(VirtualFree(at as *mut _, 0, MEM_RELEASE), 0);
+            }
+        }
+    }
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {

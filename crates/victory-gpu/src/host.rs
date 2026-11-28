@@ -8664,7 +8664,7 @@ fn split_line(frames: f64) {
          written, {:.0} askings refused); {:.0} questions about holes; view ranges: {:.0} answered by their \
          bits, {:.0} by the guards whole, {:.0} block by block; {:.0} blocks made read-only, {:.0} opened by ourselves; {:.1} ms \
          waiting for the guards, {:.1} ms changing protections; pages taken for the card: {:.1} MB compared, {:.1} MB of them \
-         as they were, {:.1} MB to go up in {:.0} runs (VICTORY_SEND_CHANGED)",
+         as they were, {:.1} MB to go up in {:.0} runs (VICTORY_SEND_CHANGED); {:.0} askings skipped by the placeholder list",
         a[0],
         a[1] / 1024.0,
         a[11] / 1e6,
@@ -8682,6 +8682,7 @@ fn split_line(frames: f64) {
         s[1] / 1048576.0,
         s[2] / 1048576.0,
         s[3],
+        a[13],
     );
     tracing::info!(
         "the pass over the heap's views per frame: {:.1} ms looking at slots, {:.1} their copies' spans and refreshes, {:.1} textures; the \
@@ -11024,9 +11025,9 @@ impl Host {
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
             // The proxy paces generated frames against the display.
-            let probe = crate::timeline::hitch::start();
+            let present_wait = crate::timeline::hitch::start();
             let status = p.swap_chain.Present(u32::from(generated), DXGI_PRESENT(0));
-            crate::timeline::hitch::finish(probe, "host swap chain Present", p.swap_chain.as_raw() as u64, frame);
+            crate::timeline::hitch::finish(present_wait, "host swap chain Present", p.swap_chain.as_raw() as u64, frame);
             if status == windows::Win32::Foundation::S_OK {
                 if let Some(meter) = &mut p.live_diag {
                     let at = std::time::Instant::now();

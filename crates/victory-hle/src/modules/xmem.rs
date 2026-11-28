@@ -137,6 +137,10 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
+    if kind & MEM_REPLACE_PLACEHOLDER != 0 {
+        // Windows can replace a placeholder with a write-watched allocation.
+        victory_gpu::title_memory_forget_unwatched(base as usize, size);
+    }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
     let at = unsafe {
@@ -176,6 +180,9 @@ pub extern "system" fn XMemVirtualAlloc(
             at = format_args!("{at:p}"),
             "XMemVirtualAlloc"
         );
+    }
+    if !at.is_null() && kind & MEM_RESERVE != 0 && kind & MEM_WRITE_WATCH == 0 {
+        victory_gpu::title_memory_unwatched(at as usize, size);
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
@@ -2069,6 +2076,7 @@ fn activate(physical: &mut Physical, base: usize, bytes: usize) -> bool {
     // SAFETY (both): placeholders of the reservation, nothing mapped in them.
     // Joined, if split (a reservation never split is one already).
     unsafe { VirtualFree(base as *mut c_void, bytes, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) };
+    victory_gpu::title_memory_forget_unwatched(base, bytes);
     let at = unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
@@ -2086,6 +2094,7 @@ fn activate(physical: &mut Physical, base: usize, bytes: usize) -> bool {
         return false;
     }
     physical.holes.retain(|&at, _| at < base || at >= end);
+    victory_gpu::title_memory_unwatched(base, bytes);
     victory_gpu::title_memory_allocated(base, bytes);
     victory_gpu::title_memory_unguarded(base, bytes, true);
     PRIVATE_REGIONS.lock().unwrap_or_else(|e| e.into_inner()).push(PrivateRegion { base, bytes, refused: false });
