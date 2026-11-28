@@ -28,6 +28,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, RwLock};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
@@ -54,9 +55,42 @@ fn parts_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PAGE_PARTS").is_none_or(|v| v != "0"))
 }
 
+/// Lock-free refresh proofs and scoped refresh/landing workers, off by default.
+pub(crate) fn page_epochs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PAGE_EPOCHS").is_some_and(|v| v == "1"))
+}
+
+mod epochs;
+use epochs::PageEpochs;
+static WRITTEN_EPOCHS: PageEpochs = PageEpochs::new();
+
+/// A stable proof cannot straddle a write that bypasses the watch or a
+/// guard publication. Low bits count active changes; high bits distinguish
+/// a finished change from the state before it.
+static PROOF_CHANGES: AtomicU64 = AtomicU64::new(0);
+const ACTIVE_CHANGES: u64 = u32::MAX as u64;
+pub(crate) struct ProofChange;
+
+impl ProofChange {
+    pub(crate) fn begin() -> Option<Self> {
+        if !page_epochs() {
+            return None;
+        }
+        PROOF_CHANGES.fetch_add(1, Ordering::AcqRel);
+        Some(Self)
+    }
+}
+
+impl Drop for ProofChange {
+    fn drop(&mut self) {
+        PROOF_CHANGES.fetch_add(ACTIVE_CHANGES, Ordering::AcqRel);
+    }
+}
+
 impl Shard {
-    const fn new() -> Shard {
-        Shard { written: BTreeMap::new(), parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()) }
+    const fn new(mirror: bool) -> Shard {
+        Shard { mirror, written: BTreeMap::new(), parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()) }
     }
 
     /// Page `page` was found written by asking `now`: the parts in `parts`
@@ -67,8 +101,16 @@ impl Shard {
     /// (renderer port #7) another asking with a higher number may have
     /// noted it first.
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        self.note_in(page, parts, now, (self.mirror && page_epochs()).then_some(&WRITTEN_EPOCHS))
+    }
+
+    fn note_in(&mut self, page: usize, parts: u16, now: u64, epochs: Option<&PageEpochs>) -> u64 {
         let before = self.written.get(&page).copied().unwrap_or(0);
-        self.written.insert(page, before.max(now));
+        let latest = before.max(now);
+        if let Some(epochs) = epochs {
+            epochs.set(page, latest);
+        }
+        self.written.insert(page, latest);
         if parts == WHOLE || !parts_on() {
             if now >= before {
                 self.parts.remove(&page);
@@ -131,6 +173,7 @@ struct Notes([RwLock<Shard>; SHARDS]);
 
 /// A part of [`Notes`].
 struct Shard {
+    mirror: bool,
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
@@ -140,8 +183,8 @@ struct Shard {
 }
 
 impl Notes {
-    const fn new() -> Notes {
-        Notes([const { RwLock::new(Shard::new()) }; SHARDS])
+    const fn new<const MIRROR: bool>() -> Notes {
+        Notes([const { RwLock::new(Shard::new(MIRROR)) }; SHARDS])
     }
 
     /// The part of `page`, with the journal held alone.
@@ -326,6 +369,34 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     })
 }
 
+static AHEAD_VERSION: AtomicU64 = AtomicU64::new(0);
+
+/// Reused across the batches of a submission. Retains the journal's indexed coverage lookup.
+#[derive(Default)]
+pub(crate) struct EpochAhead {
+    ahead: Ahead,
+    version: u64,
+}
+
+impl EpochAhead {
+    pub(crate) fn capture(&mut self) {
+        let j = journal();
+        let version = AHEAD_VERSION.load(Ordering::Acquire);
+        if version == self.version {
+            return;
+        }
+        self.ahead.ranges.clear();
+        self.ahead.ranges.extend_from_slice(&j.ahead.ranges);
+        self.ahead.most.clear();
+        self.ahead.most.extend_from_slice(&j.ahead.most);
+        self.version = version;
+    }
+
+    fn current(&self) -> bool {
+        self.version == AHEAD_VERSION.load(Ordering::Acquire)
+    }
+}
+
 struct Journal {
     /// Per page, the asking that last found it written, and its parts'
     /// ([`Shard`]).
@@ -341,6 +412,15 @@ struct Journal {
     kept: bool,
 }
 
+impl Journal {
+    fn ahead_mut(&mut self) -> &mut Ahead {
+        if page_epochs() {
+            AHEAD_VERSION.fetch_add(1, Ordering::AcqRel);
+        }
+        &mut self.ahead
+    }
+}
+
 /// Read by many threads at once (a submission's refreshes run on several),
 /// written only to note an answer: the kernel is asked, and view memory
 /// guarded, with the range held in [`ASKING`] and not under this lock. Under
@@ -348,7 +428,7 @@ struct Journal {
 /// the submitting thread, and one in six of those at the six threads beside
 /// it, found it waiting for that lock (run pooloff1).
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
-    notes: Notes::new(),
+    notes: Notes::new::<true>(),
     ahead: Ahead::new(),
     ahead_asked: 0,
     kept: false,
@@ -358,6 +438,7 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
 /// furthest end of it and those before it: whether one holds a range is
 /// found in a few steps. Each refresh asked it two or three times, through
 /// all of the ranges (10,000 refreshes a frame, a few hundred ranges).
+#[derive(Default)]
 struct Ahead {
     ranges: Vec<(usize, usize)>,
     most: Vec<usize>,
@@ -910,6 +991,9 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
 
 /// [`ask_ahead`]; `held`: the caller holds everything ([`Asking::hold_all`]).
 fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
+    if !held && page_epochs() && journal().kept {
+        return;
+    }
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
@@ -953,6 +1037,7 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         written.extend(w);
     }
     note_hot(&written);
+    let _change = ProofChange::begin();
     if port_journal() {
         // Renderer port #7: the pages noted shared, under their parts; then
         // the number and the ranges, alone (no shared holder with a lower
@@ -960,12 +1045,12 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         let now = note_shared(&written);
         let mut j = journal_mut();
         j.ahead_asked = now;
-        j.ahead.set(asked);
+        j.ahead_mut().set(asked);
         return;
     }
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
-    j.ahead.set(asked);
+    j.ahead_mut().set(asked);
     let now = j.ahead_asked;
     for (page, parts) in written {
         j.notes.note(page, parts, now);
@@ -976,6 +1061,7 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
 /// asking with a number taken now, holding the journal shared and their
 /// parts for writing; the number.
 fn note_shared(written: &[(usize, u16)]) -> u64 {
+    let _change = ProofChange::begin();
     let j = journal();
     let mut held = j.notes.hold(shards_of_pages(written.iter().map(|w| w.0)), true);
     let now = next_asking();
@@ -1141,8 +1227,8 @@ fn ask_early(every: std::time::Duration) {
 
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
-    // Renderer port #7: nothing to change is seen shared.
-    if port_journal() {
+    // Nothing to change is seen shared.
+    if page_epochs() || port_journal() {
         let j = journal();
         if j.kept || j.ahead.ranges.is_empty() {
             port7_count(P7_SKIPPED, 1);
@@ -1151,7 +1237,7 @@ pub(crate) fn ask_ahead_done() {
     }
     let mut j = journal_mut();
     if !j.kept {
-        j.ahead.clear();
+        j.ahead_mut().clear();
     }
 }
 
@@ -1204,7 +1290,7 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     let _all = (!held).then(Asking::hold_all);
     let mut ahead = {
         let mut j = journal_mut();
-        j.ahead.take()
+        j.ahead_mut().take()
     };
     // `ask_ahead` leaves a range that lies alone to `writes`, which asks
     // once per flush: with one asking for the submission that was every
@@ -1246,13 +1332,14 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     // the two parts another thread may have asked about a range of the
     // second, copied it, and the title written it since. Under the first
     // part's number that write was older than the copy, and never copied.
+    let _change = ProofChange::begin();
     if port_journal() {
         // Renderer port #7: noted shared first (see `ask_ahead_held`).
         let now = note_shared(&written);
         let mut j = journal_mut();
         j.ahead_asked = now;
         j.kept = !ahead.is_empty();
-        j.ahead.set(ahead);
+        j.ahead_mut().set(ahead);
         return;
     }
     let mut j = journal_mut();
@@ -1262,7 +1349,7 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
         j.notes.note(page, parts, now);
     }
     j.kept = !ahead.is_empty();
-    j.ahead.set(ahead);
+    j.ahead_mut().set(ahead);
 }
 
 /// Diagnostics: the ranges a submission's asking asks about alone
@@ -1326,7 +1413,7 @@ pub(crate) fn ask_once_end() {
     let mut j = journal_mut();
     if j.kept {
         j.kept = false;
-        j.ahead.clear();
+        j.ahead_mut().clear();
     }
 }
 
@@ -1344,11 +1431,40 @@ pub(crate) fn wrote(at: usize, len: usize) {
     if !j.kept || len == 0 {
         return;
     }
+    let _change = ProofChange::begin();
     let now = next_asking();
     // What is copied from now on counts as copied after these writes (fork
     // PR 410): answers older than the writes in them made every refresh
     // until the next asking copy the pages again.
     j.ahead_asked = now;
+    note_range(&mut j, at, len, now);
+}
+
+/// Direct copy-back can write inside an existing write-watch snapshot. Its
+/// caller holds a `ProofChange` from before the put until after this note.
+/// Keep the snapshot's asking number: it describes an earlier observation.
+pub(crate) struct DirectLanding {
+    at: usize,
+    len: usize,
+    _change: ProofChange,
+}
+
+impl DirectLanding {
+    pub(crate) fn begin(at: usize, len: usize) -> Option<Self> {
+        let change = ProofChange::begin()?;
+        Some(Self { at, len, _change: change })
+    }
+}
+
+impl Drop for DirectLanding {
+    fn drop(&mut self) {
+        let mut j = journal_mut();
+        let now = next_asking();
+        note_range(&mut j, self.at, self.len, now);
+    }
+}
+
+fn note_range(j: &mut Journal, at: usize, len: usize, now: u64) {
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
         j.notes.note(page, WHOLE, now);
     }
@@ -1488,6 +1604,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         // Nothing to note: the others may go on reading.
         return Some(fresh());
     }
+    let _change = ProofChange::begin();
     let answer = if port_journal() {
         // Renderer port #7: shared, the range's parts held for writing (the
         // range is held too: no other asking notes any of it meanwhile).
@@ -1546,7 +1663,7 @@ impl ReadJournal {
     /// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
     /// asked: the submission's asking covers the range, or its blocks are known
     /// by their bits. `false` if something would have to be asked.
-    pub(crate) fn nothing_new(&mut self, start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+    pub(crate) fn nothing_new(&mut self, start: usize, end: usize, base: usize, copied: &[AtomicU64], ranged: u64) -> bool {
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
         // Read the live guard bits for every proof, including when reusing the lock.
         let known = published(start, end);
@@ -1561,9 +1678,53 @@ impl ReadJournal {
         let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
             return false;
         };
-        (ranged != 0 || taken.iter().all(|&at| at != 0))
-            && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+        (ranged != 0 || taken.iter().all(|at| at.load(Ordering::Relaxed) != 0))
+            && j.notes.each(first, last, |page, write| write <= taken[page - first].load(Ordering::Relaxed).max(ranged))
     }
+}
+
+/// Lock-free counterpart to `ReadJournal::nothing_new`. A false answer
+/// leaves the actual asking and copy to the original refresh path.
+pub(crate) fn nothing_new_epochs(
+    ahead: Option<&EpochAhead>,
+    start: usize,
+    end: usize,
+    base: usize,
+    copied: &[AtomicU64],
+    ranged: u64,
+    guarded: bool,
+) -> bool {
+    let change = PROOF_CHANGES.load(Ordering::Acquire);
+    if change & ACTIVE_CHANGES != 0 {
+        return false;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let known = published(start, end);
+    #[cfg(feature = "diagnostics")]
+    if known {
+        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+    }
+    // The snapshot answers only for write-watched pages. If a view was
+    // opened or written beside its guard, require a fresh guard ask.
+    let live = (!known && !guarded && ahead.is_none()).then(journal);
+    let watchable = || !guarded && !PROTECTED.any(first, last) && !BESIDE.any(first, last);
+    let covered = || {
+        watchable() && match ahead {
+            Some(ahead) => ahead.current() && ahead.ahead.holds(first, last),
+            None => live.as_ref().is_some_and(|j| j.ahead.holds(first, last)),
+        }
+    };
+    if !known && !covered() {
+        return false;
+    }
+    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+        return false;
+    };
+    if !WRITTEN_EPOCHS.all_within(first, last, taken, ranged) || !(if known { published(start, end) } else { covered() }) {
+        return false;
+    }
+    std::sync::atomic::fence(Ordering::Acquire);
+    PROOF_CHANGES.load(Ordering::Relaxed) == change
 }
 
 impl Tracked {
@@ -2088,6 +2249,7 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
     let Some((page, shown)) = crate::inplace::beside_page(block * BLOCK) else {
         return Beside::Cannot;
     };
+    let _change = ProofChange::begin();
     put(page.wrapping_sub(block * BLOCK));
     count.fetch_add(weight, Relaxed);
     for view in shown.iter().filter(|&&view| view != 0) {
@@ -2210,6 +2372,7 @@ fn tell_textures(block: usize, views: Option<Vec<usize>>) {
 
 /// An asking made blocks of `pages` clean and noted them in the journal.
 fn publish(pages: &[usize]) {
+    let _change = ProofChange::begin();
     if port_guard() {
         // A block's claim while its bit is set: a fault opening it meanwhile
         // clears the bit after this sets it, never before.
@@ -2938,6 +3101,7 @@ pub(crate) fn landing(at: usize, len: usize) {
 /// Returns the note's number, and for each 64 KiB block noted the number of
 /// the block's last write before (0: none is known).
 pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, Vec<(usize, u64)>) {
+    let _change = ProofChange::begin();
     let mut before = Vec::with_capacity(spans.len());
     let noted;
     // The same pages at other addresses: copies of the memory there have not
@@ -3686,6 +3850,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
+    let change = ProofChange::begin();
     {
         let g = guards();
         let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
@@ -3695,6 +3860,11 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
         if mode & 1 != 0 && guarded != 0 {
             open(&g, at, end);
         }
+    }
+    if change.is_some() {
+        let mut j = journal_mut();
+        let now = next_asking();
+        note_range(&mut j, at, len, now);
     }
     // A placed texture there changed with no descriptor written.
     crate::descriptor::host::page_written(at, len);
@@ -4504,7 +4674,7 @@ mod parts_tests {
 
     #[test]
     fn the_parts_of_a_page_written_since_it_was_taken() {
-        let mut j = Shard::new();
+        let mut j = Shard::new(false);
         assert_eq!(j.parts_since(7, 0), WHOLE);
         assert_eq!(j.note(7, WHOLE, 3), 0);
         // Parts 0 and 5 at 4, part 5 again at 6: at 2 the whole page is due.
@@ -6460,7 +6630,7 @@ mod port7_tests {
         assert_eq!(shards_of(5, 5 + SHARDS * P), u64::MAX);
         assert_eq!(pieces(P - 2, 2 * P + 3), Some(vec![(P - 2, P), (P, 2 * P), (2 * P, 2 * P + 3)]));
         assert_eq!(pieces(0, 1 << 40), None);
-        let notes = Notes::new();
+        let notes = Notes::new::<false>();
         let mut want: BTreeMap<usize, u64> = BTreeMap::new();
         let mut seed = 7;
         for n in 1..4000u64 {
@@ -6485,7 +6655,7 @@ mod port7_tests {
     /// page's note, and its parts', only go up.
     #[test]
     fn notes_only_go_up() {
-        let mut s = Shard::new();
+        let mut s = Shard::new(false);
         assert_eq!(s.note(3, WHOLE, 9), 0);
         assert_eq!(s.note(3, 0b11, 5), 9);
         assert_eq!(s.written[&3], 9);
@@ -6510,7 +6680,7 @@ mod port7_tests {
         const P: usize = 1 << SHARD_SHIFT;
         const THREADS: usize = 8;
         const ROUNDS: usize = 3000;
-        static NOTES: Notes = Notes::new();
+        static NOTES: Notes = Notes::new::<false>();
         static NUMBER: AtomicU64 = AtomicU64::new(0);
         let (done, wait) = std::sync::mpsc::channel();
         std::thread::spawn(move || {

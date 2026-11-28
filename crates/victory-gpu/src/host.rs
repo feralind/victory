@@ -8770,6 +8770,7 @@ struct Batch {
     /// Copies (by address) brought up to date ahead of the steps, and the
     /// range (from, to) ([`Batch::refresh_ahead`]).
     ahead: ByCopy<(usize, usize)>,
+    epochs_ahead: crate::watch::EpochAhead,
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
@@ -9382,11 +9383,16 @@ impl Batch {
         let mut spans = spans;
         // (Renderer port #6: on the threads beside, whatever their number.)
         let many = spans.len() > FEW || crate::watch::port_guard_plan() && spans.len() + due.len() >= 4;
+        let epochs = crate::watch::page_epochs();
         if !many {
+            if epochs {
+                self.epochs_ahead.capture();
+            }
+            let snapshot = epochs.then_some(&self.epochs_ahead);
             let _known = crate::timeline::span("refreshes in front: those known to copy nothing");
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            spans.retain(|(shadow, from, to)| !shadow.nothing_new_with(snapshot, *from, *to - *from));
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
@@ -9397,26 +9403,44 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        let chunk = if spans.len() > FEW && coalesce_watch_reads() { WATCH_READ_CHUNK } else { 1 };
-        crate::shadow::wide_each(spans.len().div_ceil(chunk) + due.len(), move |i| {
-            // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
-                due[i].refresh();
-                return;
-            };
-            if chunk > 1 {
-                let from = i * chunk;
-                Self::refresh_watch_chunk(&spans[from..(from + chunk).min(spans.len())]);
-                return;
+        if epochs {
+            if many {
+                self.epochs_ahead.capture();
             }
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                #[cfg(feature = "diagnostics")]
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            Self::update(shadow, *from, *to);
-        });
+            let snapshot = &self.epochs_ahead;
+            let chunk = if many { 8 } else { 1 };
+            crate::shadow::wide_each_scoped(due.len() + spans.len().div_ceil(chunk), 1, &|lo, hi| {
+                for i in lo..hi {
+                    let Some(part) = i.checked_sub(due.len()) else {
+                        due[i].refresh();
+                        continue;
+                    };
+                    let start = part * chunk;
+                    Self::refresh_epoch_chunk(&spans[start..(start + chunk).min(spans.len())], snapshot, many);
+                }
+            });
+        } else {
+            let chunk = if spans.len() > FEW && coalesce_watch_reads() { WATCH_READ_CHUNK } else { 1 };
+            crate::shadow::wide_each(spans.len().div_ceil(chunk) + due.len(), move |i| {
+                // The textures first: they are the longer pieces.
+                let Some(i) = i.checked_sub(due.len()) else {
+                    due[i].refresh();
+                    return;
+                };
+                if chunk > 1 {
+                    let from = i * chunk;
+                    Self::refresh_watch_chunk(&spans[from..(from + chunk).min(spans.len())]);
+                    return;
+                }
+                let (shadow, from, to) = &spans[i];
+                if many && shadow.nothing_new(*from, *to - *from) {
+                    #[cfg(feature = "diagnostics")]
+                    FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                Self::update(shadow, *from, *to);
+            });
+        }
         if ahead {
             crate::watch::ask_ahead_done();
         }
@@ -9428,6 +9452,29 @@ impl Batch {
         PREPARING[0].fetch_add(took, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    fn refresh_epoch_chunk(
+        spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
+        snapshot: &crate::watch::EpochAhead,
+        check: bool,
+    ) {
+        #[cfg(feature = "diagnostics")]
+        let mut skipped = 0;
+        for (shadow, from, to) in spans {
+            if check && shadow.nothing_new_with(Some(snapshot), *from, *to - *from) {
+                #[cfg(feature = "diagnostics")]
+                {
+                    skipped += 1;
+                }
+            } else {
+                Self::update(shadow, *from, *to);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        if skipped != 0 {
+            FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+        }
     }
 
     fn refresh_watch_chunk(spans: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) {
@@ -9487,12 +9534,20 @@ impl Batch {
         let began = std::time::Instant::now();
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
-        crate::shadow::wide_each(due.len(), move |i| {
-            let (shadow, from, to) = &due[i];
-            if !shadow.nothing_new(*from, *to - *from) {
-                Self::update(shadow, *from, *to);
-            }
-        });
+        if crate::watch::page_epochs() {
+            self.epochs_ahead.capture();
+            let grain = if due.len() > 256 { 8 } else { 1 };
+            crate::shadow::wide_each_scoped(due.len(), grain, &|lo, hi| {
+                Self::refresh_epoch_chunk(&due[lo..hi], &self.epochs_ahead, true);
+            });
+        } else {
+            crate::shadow::wide_each(due.len(), move |i| {
+                let (shadow, from, to) = &due[i];
+                if !shadow.nothing_new(*from, *to - *from) {
+                    Self::update(shadow, *from, *to);
+                }
+            });
+        }
         // The time counted is the time it took, not the threads' sum.
         let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
@@ -9518,6 +9573,13 @@ impl Batch {
             for (dst, src, len) in self.fills.drain(..) {
                 copy_mapped(dst as *mut u8, src as *const u8, len, false);
             }
+        } else if crate::watch::page_epochs() {
+            crate::shadow::wide_each_scoped(self.fills.len(), PART, &|lo, hi| {
+                for &(dst, src, len) in &self.fills[lo..hi] {
+                    copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                }
+            });
+            self.fills.clear();
         } else {
             let fills = std::mem::take(&mut self.fills);
             crate::shadow::wide_each(fills.len().div_ceil(PART), move |i| {
@@ -9549,8 +9611,15 @@ impl Batch {
         // The time counted is the time it took, not the threads' sum.
         let started = std::time::Instant::now();
         let before = PREPARING[2].load(Ordering::Relaxed);
-        let due = std::mem::take(&mut self.due);
-        crate::shadow::wide_each(due.len(), move |i| due[i].refresh());
+        if crate::watch::page_epochs() {
+            crate::shadow::wide_each_scoped(self.due.len(), 1, &|lo, hi| {
+                self.due[lo..hi].iter().for_each(|staging| staging.refresh());
+            });
+            self.due.clear();
+        } else {
+            let due = std::mem::take(&mut self.due);
+            crate::shadow::wide_each(due.len(), move |i| due[i].refresh());
+        }
         let summed = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[2].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
     }
@@ -9580,13 +9649,18 @@ impl Batch {
         // once a frame: on the threads, below.)
         const FEW: usize = 256;
         let light = crate::watch::light();
+        let epochs = crate::watch::page_epochs();
         // Renderer port #6: looked at on the threads beside, below.
         let beside = light && crate::watch::port_guard_plan() && wide_refresh() && self.refreshes.len() >= 4;
         if light && self.refreshes.len() <= FEW && !beside {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            if epochs {
+                self.epochs_ahead.capture();
+            }
+            let snapshot = epochs.then_some(&self.epochs_ahead);
+            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_with(snapshot, *from, *to - *from));
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
@@ -9613,7 +9687,17 @@ impl Batch {
             let before = PREPARING[0].load(Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
-            if light {
+            if epochs {
+                let check = light && (self.refreshes.len() > FEW || beside);
+                if check {
+                    self.epochs_ahead.capture();
+                }
+                let grain = if check { 8 } else { 1 };
+                crate::shadow::wide_each_scoped(self.refreshes.len(), grain, &|lo, hi| {
+                    Self::refresh_epoch_chunk(&self.refreshes[lo..hi], &self.epochs_ahead, check);
+                });
+                self.refreshes.clear();
+            } else if light {
                 // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
                 let chunk = if refreshes.len() > FEW && coalesce_watch_reads() { WATCH_READ_CHUNK } else { 1 };
@@ -12290,6 +12374,74 @@ mod refresh_tests {
             // A longer range was never taken whole.
             assert!(!copy.nothing_new(region, 6 * PAGE));
         }
+    }
+
+    #[test]
+    fn page_epochs_rejects_an_opened_guard_before_the_next_asking() {
+        if !crate::watch::page_epochs() {
+            return;
+        }
+        let _submission = crate::watch::submission_in_test();
+        let region = title(PAGE, true);
+        let data = memory(PAGE);
+        let copy = Shadow::unbacked(region as u64, data, PAGE as u64, false);
+        // SAFETY: the test owns the view and the copy.
+        unsafe { (region as *mut u8).write_volatile(3) };
+        assert_eq!(copy.update(region, PAGE), PAGE);
+        assert!(copy.nothing_new(region, PAGE));
+        // SAFETY: this faults through the real guard handler.
+        unsafe { (region as *mut u8).write_volatile(4) };
+        assert!(!copy.nothing_new(region, PAGE));
+        assert_ne!(copy.update(region, PAGE), 0);
+        // SAFETY: the copy holds the byte just refreshed.
+        assert_eq!(unsafe { data.read() }, 4);
+    }
+
+    #[test]
+    fn page_epochs_rejects_expired_coverage_and_landing_writes() {
+        if !crate::watch::page_epochs() {
+            return;
+        }
+        let _submission = crate::watch::submission_in_test();
+        let region = title(2 * PAGE, false);
+        // SAFETY: the test owns both pages. Commit them before the first ask.
+        unsafe { std::ptr::write_bytes(region as *mut u8, 0, 2 * PAGE) };
+        let data = memory(2 * PAGE);
+        let copy = Shadow::unbacked(region as u64, data, (2 * PAGE) as u64, false);
+        let ranges = [(region, region + PAGE), (region + PAGE, region + 2 * PAGE)];
+        let mut snapshot = crate::watch::EpochAhead::default();
+        crate::watch::ask_once(&ranges);
+        copy.update(region, PAGE);
+        snapshot.capture();
+        assert!(copy.nothing_new_with(Some(&snapshot), region, PAGE));
+        crate::watch::ask_once_end();
+        assert!(!copy.nothing_new_with(Some(&snapshot), region, PAGE));
+
+        crate::watch::ask_once(&ranges);
+        snapshot.capture();
+        assert!(copy.nothing_new_with(Some(&snapshot), region, PAGE));
+        let write = crate::watch::DirectLanding::begin(region, 1);
+        assert!(!copy.nothing_new_with(Some(&snapshot), region, PAGE));
+        // SAFETY: the test owns this allocation.
+        unsafe { (region as *mut u8).write(1) };
+        drop(write);
+        assert!(!copy.nothing_new_with(Some(&snapshot), region, PAGE));
+        assert_ne!(copy.update(region, PAGE), 0);
+        // SAFETY: the copy holds the byte just refreshed.
+        assert_eq!(unsafe { data.read() }, 1);
+
+        crate::watch::ask_once(&ranges);
+        copy.update(region, PAGE);
+        snapshot.capture();
+        assert!(copy.nothing_new_with(Some(&snapshot), region, PAGE));
+        // SAFETY: the test owns this allocation.
+        unsafe { (region as *mut u8).write(2) };
+        crate::watch::landed_beside(&[region / 4096], &[(region, 1)]);
+        assert!(!copy.nothing_new_with(Some(&snapshot), region, PAGE));
+        assert_ne!(copy.update(region, PAGE), 0);
+        // SAFETY: the copy holds the byte just refreshed.
+        assert_eq!(unsafe { data.read() }, 2);
+        crate::watch::ask_once_end();
     }
 
     /// Of a copy in the card's memory only the dwords title memory changed go

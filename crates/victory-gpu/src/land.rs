@@ -29,7 +29,7 @@
 //! [`crate::watch::landed_beside`] notes the blocks written afterwards, so
 //! that the next refresh takes them as before.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 /// The unit pieces are cut in (of title memory), and the guards' blocks.
@@ -200,6 +200,9 @@ struct Pool {
     state: Mutex<State>,
     more: Condvar,
     idle: Condvar,
+    /// Scoped batches claim pieces here, with state used only to join and leave.
+    next: AtomicUsize,
+    scoped: bool,
     /// One batch at a time.
     turn: Mutex<()>,
     threads: usize,
@@ -232,6 +235,8 @@ impl Pool {
             state: Mutex::new(State { work: None, next: 0, count: 0, running: 0, panicked: false }),
             more: Condvar::new(),
             idle: Condvar::new(),
+            next: AtomicUsize::new(0),
+            scoped: crate::watch::page_epochs(),
             turn: Mutex::new(()),
             threads,
         }));
@@ -250,6 +255,10 @@ impl Pool {
     }
 
     fn help(&self) {
+        if self.scoped {
+            self.help_scoped();
+            return;
+        }
         let mut state = self.state();
         loop {
             let Some((work, i)) = take(&mut state) else {
@@ -271,6 +280,40 @@ impl Pool {
         }
     }
 
+    fn help_scoped(&self) {
+        let mut state = self.state();
+        loop {
+            let Some(work) = state.work.filter(|_| self.next.load(Ordering::Relaxed) < state.count) else {
+                state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            let count = state.count;
+            state.running += 1;
+            drop(state);
+            // SAFETY: registered in running under the state lock.
+            let panicked = self.run_scoped(count, unsafe { &*work.0 }).is_err();
+            state = self.state();
+            state.running -= 1;
+            state.panicked |= panicked;
+            if state.running == 0 && state.work.is_none() {
+                self.idle.notify_one();
+            }
+        }
+    }
+
+    fn run_scoped(&self, count: usize, f: &(dyn Fn(usize) + Sync)) -> std::thread::Result<()> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            loop {
+                let i = self.next.fetch_add(1, Ordering::Relaxed);
+                if i >= count {
+                    break;
+                }
+                let _working = crate::timeline::span("a landing's job");
+                f(i);
+            }
+        }))
+    }
+
     /// Calls `f` with every number below `count`, on the pool's threads and
     /// this one, and returns when every call has.
     fn each(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
@@ -285,18 +328,27 @@ impl Pool {
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
         let mut state = self.state();
         (state.work, state.next, state.count, state.panicked) = (Some(work), 0, count, false);
+        if self.scoped {
+            self.next.store(0, Ordering::Relaxed);
+        }
         drop(state);
         if count > self.threads {
             self.more.notify_all();
         } else {
             (1..count).for_each(|_| self.more.notify_one());
         }
-        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            loop {
-                let Some((_, i)) = take(&mut self.state()) else { break };
-                f(i);
-            }
-        }));
+        let ran = if self.scoped {
+            let ran = self.run_scoped(count, f);
+            self.next.store(count, Ordering::Relaxed);
+            ran
+        } else {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                loop {
+                    let Some((_, i)) = take(&mut self.state()) else { break };
+                    f(i);
+                }
+            }))
+        };
         let mut state = self.state();
         // (After a panic here: nothing more is begun.)
         state.work = None;
@@ -480,6 +532,8 @@ fn anytime() -> bool {
 pub(crate) struct Notes {
     /// Pages of 4 KiB, by number.
     pages: Vec<usize>,
+    /// A beside write is outside the kernel watch. Proofs wait for its notes.
+    changing: Option<crate::watch::ProofChange>,
     /// Per piece, from the first such page to the last: address, bytes.
     spans: Vec<(usize, usize)>,
     /// Per piece put beside the guards, all of it: its 64 KiB block and the
@@ -519,6 +573,7 @@ impl Notes {
     /// At the end of a job: what it wrote beside the guards is noted.
     pub(crate) fn flush(&mut self) {
         if self.pages.is_empty() {
+            self.changing = None;
             return;
         }
         let noting = std::time::Instant::now();
@@ -540,6 +595,7 @@ impl Notes {
         self.pages.clear();
         self.spans.clear();
         self.landed.clear();
+        self.changing = None;
         spent(stat::NOTES, noting);
     }
 }
@@ -595,6 +651,7 @@ unsafe fn piece_at(
     // stays; else it is opened once for the piece.
     let mut differing = [true; BLOCK / PAGE + 1];
     let base = title / PAGE;
+    let mut direct_write = None;
     if beside.is_none() {
         drop(reading);
         differing.fill(false);
@@ -611,8 +668,11 @@ unsafe fn piece_at(
         let last = differing.iter().rposition(|&d| d).unwrap_or(first);
         let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));
         let opening = std::time::Instant::now();
+        direct_write = crate::watch::DirectLanding::begin(from, to - from);
         crate::watch::landing(from, to - from);
         spent(stat::NOTES, opening);
+    } else if notes.changing.is_none() {
+        notes.changing = crate::watch::ProofChange::begin();
     }
     let into = beside.unwrap_or(title);
     let since = crate::watch::changes();
@@ -661,6 +721,7 @@ unsafe fn piece_at(
             }
         }
     });
+    drop(direct_write);
     if let Some((from, to)) = span {
         notes.spans.push((from, to - from));
         // Not through a copy that is not to be noted, if that is asked: the

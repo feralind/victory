@@ -16,7 +16,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -40,19 +40,23 @@ pub(crate) struct Shadow {
     /// Where the title buffer starts and how long it is.
     start: u64,
     len: u64,
+    /// Serializes copy stamps and partial-range metadata writers.
+    copy_lock: Mutex<()>,
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
-    copied: Mutex<Vec<u64>>,
+    copied: Box<[AtomicU64]>,
     /// Two ranges of title memory taken whole, the last one and the longest,
     /// and the asking after which each was ([`Shadow::copy_stale`]). A page
-    /// a range holds in part cannot say so in `copied`. Locked inside
-    /// `copied`'s lock.
-    ranged: Mutex<[(usize, usize, u64); 2]>,
+    /// a range holds in part cannot say so in `copied`. Readers outside
+    /// `copy_lock` use the sequence to keep each tuple coherent.
+    ranged: [(AtomicUsize, AtomicUsize, AtomicU64); 2],
+    ranged_seq: AtomicU64,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
+    pending_live: std::sync::atomic::AtomicBool,
     /// With [`relay`]: how many submissions not yet copied back declared
     /// each range of `pending` ([`Flights`]). Locked inside `pending`'s
     /// lock.
@@ -728,7 +732,10 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
             continue;
         };
         let written: std::collections::HashMap<usize, u64> = written.into_iter().collect();
-        let copied = shadow.copied.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let copied = {
+            let _lock = shadow.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+            shadow.copied.iter().map(|slot| slot.load(Ordering::Relaxed)).collect::<Vec<_>>()
+        };
         for (i, &at) in copied.iter().enumerate() {
             let page = start / PAGE + i;
             if at == 0 || written.get(&page).is_some_and(|&w| w > at) {
@@ -1545,11 +1552,32 @@ pub(crate) fn wide_back() -> bool {
 
 type Job = Box<dyn FnOnce() + Send>;
 
+#[derive(Clone, Copy)]
+struct ScopedWork {
+    work: *const (dyn Fn(usize, usize) + Sync),
+    len: usize,
+    grain: usize,
+    chunks: usize,
+}
+
+// SAFETY: the closure is Sync and stays borrowed until the owner closes
+// admission and all registered helpers leave it.
+unsafe impl Send for ScopedWork {}
+
+struct WorkQueue {
+    jobs: std::collections::VecDeque<Job>,
+    scoped: Option<ScopedWork>,
+    scoped_panicked: bool,
+}
+
 /// Threads kept for [`wide`]: what they are to do, and the word that there
 /// is something.
 struct Workers {
-    jobs: Mutex<std::collections::VecDeque<Job>>,
+    queue: Mutex<WorkQueue>,
     more: std::sync::Condvar,
+    scoped_idle: std::sync::Condvar,
+    scoped_remaining: std::sync::atomic::AtomicIsize,
+    scoped_running: AtomicUsize,
     /// How many jobs there are, for [`spin`].
     there: std::sync::atomic::AtomicUsize,
 }
@@ -1586,8 +1614,11 @@ fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
     let workers = WORKERS.get_or_init(|| Workers {
-        jobs: Mutex::new(std::collections::VecDeque::new()),
+        queue: Mutex::new(WorkQueue { jobs: std::collections::VecDeque::new(), scoped: None, scoped_panicked: false }),
         more: std::sync::Condvar::new(),
+        scoped_idle: std::sync::Condvar::new(),
+        scoped_remaining: std::sync::atomic::AtomicIsize::new(0),
+        scoped_running: AtomicUsize::new(0),
         there: std::sync::atomic::AtomicUsize::new(0),
     });
     STARTED.call_once(|| {
@@ -1595,27 +1626,130 @@ fn workers() -> &'static Workers {
             let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
                 crate::cores::keep_helper_on_fast_cores("victory-wide");
                 let workers = WORKERS.get().expect("made above");
-                loop {
-                    let job = {
-                        // A little while awake first: the next work comes
-                        // within microseconds more often than not.
-                        spin(|| workers.there.load(Ordering::Acquire) > 0);
-                        let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                        loop {
-                            if let Some(job) = jobs.pop_front() {
-                                workers.there.fetch_sub(1, Ordering::AcqRel);
-                                break job;
-                            }
-                            jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
-                        }
-                    };
-                    let _working = crate::timeline::span("a job for another thread");
-                    job();
-                }
+                workers.help();
             });
         }
     });
     workers
+}
+
+impl Workers {
+    fn queue(&self) -> std::sync::MutexGuard<'_, WorkQueue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn help(&self) -> ! {
+        enum JobKind {
+            Owned(Job),
+            Scoped(ScopedWork),
+        }
+        loop {
+            spin(|| self.there.load(Ordering::Acquire) > 0 || self.scoped_remaining.load(Ordering::Acquire) > 0);
+            let job = {
+                let mut queue = self.queue();
+                loop {
+                    if let Some(work) = queue.scoped
+                        && self.scoped_remaining.load(Ordering::Relaxed) > 0
+                    {
+                        self.scoped_running.fetch_add(1, Ordering::Relaxed);
+                        break JobKind::Scoped(work);
+                    }
+                    if let Some(job) = queue.jobs.pop_front() {
+                        self.there.fetch_sub(1, Ordering::AcqRel);
+                        break JobKind::Owned(job);
+                    }
+                    queue = self.more.wait(queue).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let _working = crate::timeline::span("a job for another thread");
+            match job {
+                JobKind::Owned(job) => job(),
+                JobKind::Scoped(work) => {
+                    // SAFETY: registered under the queue lock before borrowing.
+                    let panicked = unsafe { self.run_scoped(work) }.is_err();
+                    if panicked {
+                        self.queue().scoped_panicked = true;
+                    }
+                    if self.scoped_running.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        let _queue = self.queue();
+                        self.scoped_idle.notify_one();
+                    }
+                }
+            }
+        }
+    }
+
+    /// # Safety
+    /// The owner or a registered helper holds the closure's lifetime.
+    unsafe fn run_scoped(&self, work: ScopedWork) -> std::thread::Result<()> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            loop {
+                let remaining = self.scoped_remaining.fetch_sub(1, Ordering::Relaxed);
+                if remaining <= 0 {
+                    break;
+                }
+                let lo = (work.chunks - remaining as usize) * work.grain;
+                // SAFETY: the caller registered (or owns) the borrow.
+                unsafe { (*work.work)(lo, lo + work.grain.min(work.len - lo)) };
+            }
+        }))
+    }
+}
+
+/// Runs borrowed chunks on the wide helpers and the caller. Helpers lock
+/// once to join the batch, then claim chunks independently. Nested or
+/// concurrent calls whose batch cannot be admitted run on the caller.
+pub(crate) fn wide_each_scoped(len: usize, grain: usize, f: &(dyn Fn(usize, usize) + Sync)) {
+    let grain = grain.max(1);
+    let chunks = len.div_ceil(grain);
+    if chunks == 0 {
+        return;
+    }
+    if chunks == 1 {
+        f(0, len);
+        return;
+    }
+    let workers = workers();
+    let mut queue = workers.queue();
+    if queue.scoped.is_some() {
+        drop(queue);
+        for lo in (0..len).step_by(grain) {
+            f(lo, lo + grain.min(len - lo));
+        }
+        return;
+    }
+    let _wide = crate::timeline::span("work spread over threads");
+    // SAFETY: the borrow ends after admission closes and every helper joins,
+    // including when the caller or a helper panics.
+    let work = unsafe {
+        std::mem::transmute::<*const (dyn Fn(usize, usize) + Sync + '_), *const (dyn Fn(usize, usize) + Sync + 'static)>(f)
+    };
+    let remaining = chunks.try_into().expect("too many chunks");
+    let work = ScopedWork { work, len, grain, chunks };
+    queue.scoped = Some(work);
+    queue.scoped_panicked = false;
+    workers.scoped_remaining.store(remaining, Ordering::Release);
+    drop(queue);
+    if chunks > wide_threads() {
+        workers.more.notify_all();
+    } else {
+        (1..chunks).for_each(|_| workers.more.notify_one());
+    }
+    // SAFETY: the closure is borrowed by this frame.
+    let ran = unsafe { workers.run_scoped(work) };
+    workers.scoped_remaining.store(0, Ordering::Release);
+    spin(|| workers.scoped_running.load(Ordering::Acquire) == 0);
+    let mut queue = workers.queue();
+    while workers.scoped_running.load(Ordering::Acquire) > 0 {
+        queue = workers.scoped_idle.wait(queue).unwrap_or_else(|e| e.into_inner());
+    }
+    queue.scoped = None;
+    let panicked = queue.scoped_panicked;
+    drop(queue);
+    if let Err(panic) = ran {
+        std::panic::resume_unwind(panic);
+    }
+    assert!(!panicked, "a scoped wide job panicked");
 }
 
 /// Runs `jobs` on the kept threads and on this one, and returns when all
@@ -1631,11 +1765,11 @@ fn wide(jobs: Vec<Job>) {
     let _wide = crate::timeline::span("work spread over threads");
     let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
     {
-        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut queue = workers.queue.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
             let left = left.clone();
             workers.there.fetch_add(1, Ordering::AcqRel);
-            queue.push_back(Box::new(move || {
+            queue.jobs.push_back(Box::new(move || {
                 job();
                 let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
                 *n -= 1;
@@ -1647,7 +1781,7 @@ fn wide(jobs: Vec<Job>) {
     }
     workers.more.notify_all();
     loop {
-        let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        let job = workers.queue.lock().unwrap_or_else(|e| e.into_inner()).jobs.pop_front();
         match job {
             Some(job) => {
                 workers.there.fetch_sub(1, Ordering::AcqRel);
@@ -1878,6 +2012,31 @@ pub(crate) fn back_line(frames: f64) {
 
 #[cfg(test)]
 mod wide_tests {
+    #[test]
+    fn page_epochs_scoped_workers_visit_every_chunk_and_recover_from_panic() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for (len, grain) in [(0, 4), (1, 8), (29, 1), (133, 8), (2049, 17)] {
+            let hits: Vec<_> = (0..len).map(|_| AtomicUsize::new(0)).collect();
+            super::wide_each_scoped(len, grain, &|lo, hi| {
+                super::wide_each_scoped(hi - lo, 2, &|from, to| {
+                    hits[lo + from..lo + to].iter().for_each(|hit| {
+                        hit.fetch_add(1, Ordering::Relaxed);
+                    });
+                });
+            });
+            assert!(hits.iter().all(|hit| hit.load(Ordering::Relaxed) == 1));
+        }
+        let panic = std::panic::catch_unwind(|| {
+            super::wide_each_scoped(192, 1, &|lo, _| assert_ne!(lo, 9));
+        });
+        assert!(panic.is_err());
+        let hits = AtomicUsize::new(0);
+        super::wide_each_scoped(192, 7, &|lo, hi| {
+            hits.fetch_add(hi - lo, Ordering::Relaxed);
+        });
+        assert_eq!(hits.into_inner(), 192);
+    }
+
     use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2394,6 +2553,7 @@ fn under_wide() -> bool {
 /// shortcut: a piece with very many runs has them joined over small gaps,
 /// where the old race is left.
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
+    let _write = crate::watch::DirectLanding::begin(at, title.len());
     crate::watch::landing(at, title.len());
     if !exact_back() {
         crate::host::write_mapped(at as *mut u8, merged.as_ptr(), merged.len());
@@ -2844,13 +3004,13 @@ mod piece_tests {
 /// merged nor a reason to settle; the refresh leaves such ranges alone, and
 /// shaders read zeros there (fxceless/victory-fork#206: missing geometry
 /// with `VICTORY_LATE_WAIT`/`VICTORY_RELAY`).
-fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
+fn stale_pages_in(base: usize, copied: &[AtomicU64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
     (a / PAGE..e.div_ceil(PAGE))
         .filter(|&page| page >= base)
-        .filter(|&page| match copied.get(page - base) {
+        .filter(|&page| match copied.get(page - base).map(|at| at.load(Ordering::Relaxed)) {
             None => false,
             Some(0) => true,
-            Some(&at) => written
+            Some(at) => written
                 .binary_search_by_key(&page, |&(p, _)| p)
                 .is_ok_and(|i| written[i].1 > at),
         })
@@ -2967,7 +3127,7 @@ mod stale_tests {
     #[test]
     fn pages_never_taken_are_stale_written_or_not() {
         let base = 0x100;
-        let copied = [5, 0, 5, 5];
+        let copied = [5, 0, 5, 5].map(AtomicU64::new);
         let at = |page: usize| page * PAGE;
         // Page 0x101 was never taken; page 0x102 was written after it was
         // taken, page 0x103 before.
@@ -3015,8 +3175,8 @@ pub(crate) fn window_use() -> [u64; 8] {
     let mut out = [0u64; 8];
     let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     for s in loose.values() {
-        let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
+        let _lock = s.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let pages = s.copied.iter().filter(|at| at.load(Ordering::Relaxed) != 0).count() as u64;
         out[0] += (pages * PAGE as u64).min(s.len);
         if crate::host::references(&s.buffer) > 1 {
             out[1] += 1;
@@ -3288,10 +3448,13 @@ impl Shadow {
             gpu,
             start,
             len,
-            copied: Mutex::new(vec![0; pages as usize]),
-            ranged: Mutex::default(),
+            copy_lock: Mutex::default(),
+            copied: (0..pages).map(|_| AtomicU64::new(0)).collect(),
+            ranged: Default::default(),
+            ranged_seq: AtomicU64::new(0),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
+            pending_live: std::sync::atomic::AtomicBool::new(false),
             flights: Mutex::default(),
             before: Mutex::default(),
             merging: RwLock::default(),
@@ -3373,6 +3536,9 @@ impl Shadow {
         // Dispatches declare the same ranges thousands of times.
         if pending.contains(&range) {
             return;
+        }
+        if pending.is_empty() && crate::watch::page_epochs() {
+            self.pending_live.store(true, Ordering::Release);
         }
         // In the card's memory: no snapshot. What shaders wrote is found on
         // the card (`Host::card_before` reads the declared ranges from the
@@ -3692,6 +3858,9 @@ impl Shadow {
         } else {
             pending.retain(|r| !ranges.contains(r));
         }
+        if pending.is_empty() && crate::watch::page_epochs() {
+            self.pending_live.store(false, Ordering::Release);
+        }
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -3790,9 +3959,9 @@ impl Shadow {
             return true;
         }
         let base = start / PAGE;
-        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
         busy.into_iter().any(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => !stale_pages_in(base, &copied, a, e, &written).is_empty(),
+            Some((_, written)) => !stale_pages_in(base, &self.copied, a, e, &written).is_empty(),
             None => true,
         })
     }
@@ -3855,8 +4024,8 @@ impl Shadow {
             };
             let t = under_ns(0, t);
             let stale: Vec<usize> = {
-                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                stale_pages_in(base, &copied, a, e, &written)
+                let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+                stale_pages_in(base, &self.copied, a, e, &written)
             };
             UNDER_NS[8].fetch_add(stale.len() as u64, Ordering::Relaxed);
             let t = under_ns(1, t);
@@ -3942,10 +4111,10 @@ impl Shadow {
             drop(before);
             drop(merging);
             {
-                let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
                 for page in taken {
-                    if let Some(at) = copied.get_mut(page - base) {
-                        *at = now;
+                    if let Some(at) = self.copied.get(page - base) {
+                        at.store(now, Ordering::Release);
                     }
                 }
             }
@@ -4097,7 +4266,33 @@ impl Shadow {
     /// nothing, and knows it without asking anything
     /// (`crate::watch::ReadJournal`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
-        self.nothing_new_in(&mut crate::watch::ReadJournal::default(), address, len)
+        self.nothing_new_with(None, address, len)
+    }
+
+    pub(crate) fn nothing_new_with(&self, ahead: Option<&crate::watch::EpochAhead>, address: usize, len: usize) -> bool {
+        if !crate::watch::page_epochs() {
+            return self.nothing_new_in(&mut crate::watch::ReadJournal::default(), address, len);
+        }
+        if self.place.is_some() {
+            return true;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), address.saturating_add(len).min(end));
+        if from >= to {
+            return true;
+        }
+        let watched = self.watched.load(Ordering::Acquire);
+        if !matches!(watched, 1 | GUARDED) || self.pending_live.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(ranged) = self.ranged_epochs(from, to) else {
+            return false;
+        };
+        let same = crate::watch::nothing_new_epochs(ahead, from, to, start / PAGE, &self.copied, ranged, watched == GUARDED)
+            && !self.pending_live.load(Ordering::Acquire)
+            && self.watched.load(Ordering::Acquire) == watched;
+        self.note_unchanged(from, to, same);
+        same
     }
 
     pub(crate) fn nothing_new_in(&self, journal: &mut crate::watch::ReadJournal, address: usize, len: usize) -> bool {
@@ -4116,27 +4311,56 @@ impl Shadow {
         if journal.lock_shadow(&self.pending).iter().any(|&(a, e)| a < to && e > from) {
             return false;
         }
-        let copied = journal.lock_shadow(&self.copied);
-        let ranged = Self::ranged_in(&journal.lock_shadow(&self.ranged), from, to);
-        let same = journal.nothing_new(from, to, start / PAGE, &copied, ranged);
+        let _lock = journal.lock_shadow(&self.copy_lock);
+        let same = journal.nothing_new(from, to, start / PAGE, &self.copied, self.ranged(from, to));
+        self.note_unchanged(from, to, same);
+        same
+    }
+
+    fn note_unchanged(&self, _from: usize, _to: usize, _same: bool) {
         #[cfg(feature = "diagnostics")]
-        if same {
+        if _same {
+            let (from, to) = (_from, _to);
             use crate::copystat::{C, add};
             add(C::Checked, (to - from) as u64);
             add(C::Unchanged, (to - from) as u64);
         }
-        same
     }
 
-    /// The latest asking after which a range that holds `[from, to)` was
-    /// taken whole (0: none is known). The caller holds `copied`'s lock.
+    /// Last epoch for a copy that covers `[from, to)` (0 if unknown).
+    /// Call under `copy_lock` or validate the sequence around this read.
     fn ranged(&self, from: usize, to: usize) -> u64 {
-        let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-        Self::ranged_in(&ranged, from, to)
+        self.ranged.iter().filter_map(|(a, b, epoch)| {
+            (a.load(Ordering::Relaxed) <= from && to <= b.load(Ordering::Relaxed)).then(|| epoch.load(Ordering::Relaxed))
+        }).max().unwrap_or(0)
     }
 
-    fn ranged_in(ranged: &[(usize, usize, u64); 2], from: usize, to: usize) -> u64 {
-        ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+    fn ranged_epochs(&self, from: usize, to: usize) -> Option<u64> {
+        let seq = self.ranged_seq.load(Ordering::Acquire);
+        if seq & 1 != 0 {
+            return None;
+        }
+        let ranged = self.ranged(from, to);
+        std::sync::atomic::fence(Ordering::Acquire);
+        (self.ranged_seq.load(Ordering::Relaxed) == seq).then_some(ranged)
+    }
+
+    fn stamp_range(&self, from: usize, to: usize, now: u64) {
+        let epochs = crate::watch::page_epochs();
+        if epochs {
+            self.ranged_seq.fetch_add(1, Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Release);
+        }
+        let longest = &self.ranged[1];
+        let longest_len = longest.1.load(Ordering::Relaxed) - longest.0.load(Ordering::Relaxed);
+        for (a, b, epoch) in &self.ranged[..1 + usize::from(to - from >= longest_len)] {
+            a.store(from, Ordering::Relaxed);
+            b.store(to, Ordering::Relaxed);
+            epoch.store(now, Ordering::Relaxed);
+        }
+        if epochs {
+            self.ranged_seq.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
@@ -4146,7 +4370,7 @@ impl Shadow {
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
-                self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Release);
                 let copied = self.copy_stale(from, to, now, &written);
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
@@ -4157,7 +4381,7 @@ impl Shadow {
                 }
                 return copied;
             }
-            self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+            self.watched.store(NOT_WATCHED, Ordering::Release);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
@@ -4235,7 +4459,9 @@ impl Shadow {
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
         let base = self.start as usize / PAGE;
-        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let epochs = crate::watch::page_epochs();
+        let mut stamp = Vec::new();
         let mut writes = written.iter().peekable();
         // Pages the range holds in part are never noted in `copied`, and
         // were copied again at every refresh of the range, written or not:
@@ -4255,14 +4481,18 @@ impl Shadow {
                 }
                 _ => 0,
             };
-            let at = &mut copied[page - base];
-            let taken = (*at).max(ranged);
+            let at = &self.copied[page - base];
+            let taken = at.load(Ordering::Relaxed).max(ranged);
             if taken == 0 || write > taken {
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
                 if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
-                    *at = now;
+                    if epochs {
+                        stamp.push(at);
+                    } else {
+                        at.store(now, Ordering::Relaxed);
+                    }
                 }
                 // Cut where pages taken before meet pages never taken.
                 let again = taken != 0;
@@ -4286,13 +4516,13 @@ impl Shadow {
         }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
         let bytes = self.take_all(runs);
+        // The lock-free reader can trust these only after the copy and
+        // its card dirty ranges are complete, including any wide helpers.
+        for at in stamp {
+            at.store(now, Ordering::Release);
+        }
         if crate::watch::light() {
-            // All of the range is in the copy as of this asking.
-            let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-            ranged[0] = (from, to, now);
-            if to - from >= ranged[1].1 - ranged[1].0 {
-                ranged[1] = (from, to, now);
-            }
+            self.stamp_range(from, to, now);
         }
         bytes
     }
@@ -4319,6 +4549,14 @@ impl Shadow {
                 parts.push((at, next, known));
                 at = next;
             }
+        }
+        if crate::watch::page_epochs() {
+            wide_each_scoped(parts.len(), 1, &|lo, hi| {
+                for &(from, to, known) in &parts[lo..hi] {
+                    self.take(from, to, known);
+                }
+            });
+            return bytes;
         }
         let this = std::ptr::from_ref(self) as usize;
         wide_each(parts.len(), move |i| {
@@ -4950,13 +5188,14 @@ impl Shadow {
         let Some(page) = block.checked_sub(self.start as usize / PAGE) else {
             return false;
         };
-        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(at) = copied.get_mut(page) else {
+        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = self.copied.get(page) else {
             return false;
         };
-        let held = *at != 0 && *at >= before && crate::watch::block_published(block);
+        let at = slot.load(Ordering::Relaxed);
+        let held = at != 0 && at >= before && crate::watch::block_published(block);
         if held {
-            *at = (*at).max(now);
+            slot.store(at.max(now), Ordering::Release);
         }
         held
     }
