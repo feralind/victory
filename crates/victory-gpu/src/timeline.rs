@@ -29,6 +29,8 @@ mod report;
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use hooks::import;
+
+pub mod hitch;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use record::{Span, span};
 #[cfg(all(windows, feature = "diagnostics"))]

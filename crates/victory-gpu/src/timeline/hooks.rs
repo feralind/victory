@@ -7,7 +7,12 @@ use std::ffi::{CStr, c_void};
 use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use super::hitch;
 use super::record::{kernel, on, standing, stood_at, ticks, waited, woken};
+
+fn sparse() -> bool {
+    hitch::enabled() && !super::record::wanted()
+}
 
 type Handle = *mut c_void;
 
@@ -34,7 +39,7 @@ macro_rules! wrapped {
                     // (or the module the title imports it from).
                     let real: unsafe extern "system" fn($($type),*) $(-> $result)? =
                         unsafe { std::mem::transmute(TABLE[$index].1.load(Ordering::Relaxed)) };
-                    if !on() {
+                    if !on() && !sparse() {
                         // SAFETY: the caller's own call.
                         return unsafe { real($($arg),*) };
                     }
@@ -51,15 +56,22 @@ macro_rules! wrapped {
 /// [`GetLastError`]: windows_sys::Win32::Foundation::GetLastError
 fn wait<T>(name: &'static str, object: u64, call: impl FnOnce() -> T) -> T {
     use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
-    let t0 = ticks();
-    let result = {
+    let started = hitch::start();
+    let recording = on();
+    let t0 = if recording { ticks() } else { 0 };
+    let result = if recording {
         let _standing = standing(object);
+        call()
+    } else {
         call()
     };
     // SAFETY: plain queries of this thread's own.
     unsafe {
         let error = GetLastError();
-        waited(name, object, t0);
+        if recording {
+            waited(name, object, t0);
+        }
+        hitch::finish(started, name, object, 0);
         SetLastError(error);
     }
     result
@@ -86,7 +98,7 @@ fn real(name: &str) -> usize {
 
 /// `take(lock)`, a try that does not wait, then `wait`.
 fn lock_of(name: &'static str, lock: Handle, take: &str, call: impl FnOnce()) {
-    let take = real(take);
+    let take = if on() { real(take) } else { 0 };
     if take != 0 {
         // SAFETY: `TryEnterCriticalSection` or a `TryAcquireSRWLock` call:
         // one pointer, a truth value (one byte of it for the latter).
@@ -255,7 +267,16 @@ fn find_real() {
 /// address itself, or our wrapper of it.
 pub fn import(name: &str, address: usize) -> usize {
     if !arm() {
-        return address;
+        // Sparse mode instruments title imports only. In particular, it
+        // does not wrap our logging or the Rust runtime's idle workers.
+        if !sparse() || !matches!(name,
+            "WaitForSingleObject" | "WaitForSingleObjectEx" | "WaitForMultipleObjects"
+            | "Sleep" | "SleepEx" | "EnterCriticalSection" | "AcquireSRWLockExclusive"
+            | "AcquireSRWLockShared" | "WaitOnAddress" | "SleepConditionVariableSRW"
+            | "SleepConditionVariableCS" | "_Mtx_lock"
+        ) {
+            return address;
+        }
     }
     let Some((i, (_, at, _))) = TABLE.iter().enumerate().find(|(i, t)| *i < ONLY_REAL && t.0 == name) else {
         return address;

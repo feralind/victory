@@ -3928,7 +3928,9 @@ pub fn title_memory_remapping() -> Remapping {
             tracing::info!(met, "accesses of title threads that waited for a change of mapping");
         }
     }
+    let probe = crate::timeline::hitch::start();
     let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
+    crate::timeline::hitch::finish(probe, "title memory remapping lock", &MAPPING as *const _ as u64, 0);
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
     Remapping(changing)
@@ -3942,7 +3944,10 @@ pub struct Reading(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
 /// Not to be taken twice by one thread, nor held across anything that
 /// maps title memory.
 pub fn title_memory_reading() -> Reading {
-    Reading(MAPPING.read().unwrap_or_else(|e| e.into_inner()))
+    let probe = crate::timeline::hitch::start();
+    let reading = MAPPING.read().unwrap_or_else(|e| e.into_inner());
+    crate::timeline::hitch::finish(probe, "title memory reading lock", &MAPPING as *const _ as u64, 0);
+    Reading(reading)
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the

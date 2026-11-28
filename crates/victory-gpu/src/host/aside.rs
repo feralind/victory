@@ -26,6 +26,7 @@ impl Coming {
     pub(crate) fn wait(&self) -> Vec<Refresh> {
         let began = std::time::Instant::now();
         let _waiting = crate::timeline::span("a list's close waits for the heap's views");
+        let _probe = crate::timeline::hitch::Call::new("list close waits for heap pass", self as *const _ as u64, 0);
         let mut found = self.0.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(found) = found.take() {

@@ -10564,7 +10564,11 @@ impl Host {
             format
         };
         let (width, height) = (desc.Width as u32, desc.Height);
+        let presenter_wait = crate::timeline::hitch::start();
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        crate::timeline::hitch::finish(
+            presenter_wait, "presenter lock", &self.presenter as *const _ as u64, frame,
+        );
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
@@ -10856,7 +10860,9 @@ impl Host {
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
             // The proxy paces generated frames against the display.
+            let probe = crate::timeline::hitch::start();
             let status = p.swap_chain.Present(u32::from(generated), DXGI_PRESENT(0));
+            crate::timeline::hitch::finish(probe, "host swap chain Present", p.swap_chain.as_raw() as u64, frame);
             if status == windows::Win32::Foundation::S_OK {
                 if let Some(meter) = &mut p.live_diag {
                     let at = std::time::Instant::now();

@@ -496,6 +496,24 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 /// reads the result itself.
 extern "system" fn is_complete(this: Array, index: u32) -> bool {
     let done = status_result(this, index) != E_PENDING;
+    if victory_gpu::timeline::hitch::enabled() {
+        use std::{cell::Cell, time::Instant};
+        thread_local! {
+            static POLL: Cell<Option<(usize, u32, Instant)>> = const { Cell::new(None) };
+        }
+        let key = (this as usize, index);
+        POLL.with(|poll| {
+            let first = poll.get().filter(|&(array, slot, _)| (array, slot) == key);
+            if done {
+                poll.set(None);
+                victory_gpu::timeline::hitch::finish(
+                    first.map(|(_, _, at)| at), "DirectStorage status poll span", this as u64, u64::from(index),
+                );
+            } else if first.is_none() {
+                poll.set(Some((key.0, key.1, Instant::now())));
+            }
+        });
+    }
     if done && stream_log::on() {
         // SAFETY: as above.
         let written = &unsafe { &*this }.state.written;
@@ -1319,6 +1337,7 @@ fn queue(this: QueueRef, command: Command) {
     let Some(scheduler) = scheduler() else {
         return;
     };
+    let _probe = victory_gpu::timeline::hitch::Call::new("DirectStorage enqueue", id, 0);
     let mut lanes = scheduler.lock();
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
@@ -1363,6 +1382,7 @@ extern "system" fn submit(this: QueueRef) {
     let Some(scheduler) = scheduler() else {
         return;
     };
+    let _probe = victory_gpu::timeline::hitch::Call::new("DirectStorage submit", id, 0);
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::debug!(commands = pending, "dstorage: submit");

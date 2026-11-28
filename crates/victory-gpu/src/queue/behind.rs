@@ -686,6 +686,9 @@ impl Work for Job {
                         let st = if *ov_state == u32::MAX { ov.state.load(Relaxed) } else { *ov_state };
                         (&ov.texture, st)
                     });
+                    let _probe = crate::timeline::hitch::Call::new(
+                        "submit lane shows frame", shown.resource as u64, shown.frame,
+                    );
                     super::show_planes(&texture.texture, state, over, shown);
                 }
                 QUEUED.fetch_sub(1, Relaxed);
@@ -938,11 +941,15 @@ pub(super) fn present(
 ) {
     QUEUED.fetch_add(1, Relaxed);
     STATS[PRESENTS].fetch_add(1, Relaxed);
+    let probe = crate::timeline::hitch::start();
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
+    crate::timeline::hitch::finish(probe, "title Present enqueue", &LANE as *const _ as u64, shown.frame);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
+    let probe = crate::timeline::hitch::start();
     LANE.wait_presents(frames_most());
     let waited = began.elapsed();
+    crate::timeline::hitch::finish(probe, "title Present lane join", &LANE as *const _ as u64, shown.frame);
     STATS[AT_PRESENT].fetch_add(waited.as_micros() as u64, Relaxed);
     crate::live_diag::time(crate::live_diag::Cost::PresentJoin, waited);
 }

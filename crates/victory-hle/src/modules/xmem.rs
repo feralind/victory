@@ -676,7 +676,10 @@ pub(crate) fn stream_notice() -> bool {
 static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(Default::default);
 
 fn physical() -> MutexGuard<'static, Physical> {
-    PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
+    let probe = victory_gpu::timeline::hitch::start();
+    let physical = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+    victory_gpu::timeline::hitch::finish(probe, "xmem physical views lock", &PHYSICAL as *const _ as u64, 0);
+    physical
 }
 
 /// The title's pages. Apart from the views: DirectStorage looks pages up at
@@ -1471,6 +1474,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
     let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
+    let _probe = victory_gpu::timeline::hitch::Call::new("XMemMapPhysicalPages", base as u64, n as u64);
     let _title = TitleCall::begin();
     joiner();
     if port_on()
@@ -1529,6 +1533,9 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     n: usize,
     pages: *const usize,
 ) -> BOOL {
+    let _probe = victory_gpu::timeline::hitch::Call::new(
+        "XMemMapPhysicalPagesScatter", addresses as u64, n as u64,
+    );
     if addresses.is_null() {
         return 0;
     }
@@ -1593,6 +1600,9 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
+    let _probe = victory_gpu::timeline::hitch::Call::new(
+        "xmem map aliases", ranges.first().map_or(0, |r| r.0), ranges.len() as u64,
+    );
     let _costed = Costed::begin(None);
     lift_thread();
     if side_by_side() <= 1 {
