@@ -265,7 +265,25 @@ impl<B: Clone> Pool<B> {
         align: u64,
         now: u64,
         ripe: Ripe,
-        mut make: impl FnMut() -> Option<B>,
+        make: impl FnMut() -> Option<B>,
+    ) -> Option<(Piece, B, bool)> {
+        self.take_with_growth(len, align, now, ripe, Some(make))
+    }
+
+    /// Take only from blocks older than all running submissions. Never use
+    /// an unripe block or request a new one to fill a gap or a spare.
+    fn take_existing(&mut self, len: u64, align: u64, now: u64, ripe: Ripe) -> Option<(Piece, B, bool)> {
+        let strict = Ripe { ahead: ripe.ahead.max(1), ..ripe };
+        self.take_with_growth(len, align, now, strict, None::<fn() -> Option<B>>)
+    }
+
+    fn take_with_growth(
+        &mut self,
+        len: u64,
+        align: u64,
+        now: u64,
+        ripe: Ripe,
+        mut make: Option<impl FnMut() -> Option<B>>,
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
@@ -283,7 +301,7 @@ impl<B: Clone> Pool<B> {
                 break;
             }
         }
-        if found.is_none() && ripe.ahead > 0 {
+        if found.is_none() && ripe.ahead > 0 && make.is_some() {
             // The one that has been there the longest.
             let mut unripe: Vec<(u64, usize)> =
                 self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
@@ -293,7 +311,7 @@ impl<B: Clone> Pool<B> {
         let (i, start) = match found {
             Some(found) => found,
             None => {
-                let memory = self.grow(now, &mut make)?;
+                let memory = self.grow(now, make.as_mut()?)?;
                 let i = self.add(memory, ripe.started);
                 (i, self.blocks[i].as_mut()?.free.take(len, align)?)
             }
@@ -306,11 +324,13 @@ impl<B: Clone> Pool<B> {
                     tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
                 }
             }
-            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
-            if empty < ripe.ahead
-                && let Some(memory) = self.grow(now, &mut make)
-            {
-                self.add(memory, ripe.started);
+            if let Some(make) = &mut make {
+                let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
+                if empty < ripe.ahead
+                    && let Some(memory) = self.grow(now, make)
+                {
+                    self.add(memory, ripe.started);
+                }
             }
         }
         let block = self.blocks[i].as_mut()?;
@@ -694,6 +714,29 @@ pub(crate) unsafe fn texture(
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
+    // SAFETY: same description contract as the caller's.
+    unsafe { texture_with(device, desc, state, false) }
+}
+
+/// As [texture], using only an existing ripe range and no new heaps.
+///
+/// # Safety
+/// The description must be valid.
+pub(crate) unsafe fn texture_existing(
+    device: &ID3D12Device,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<ID3D12Resource> {
+    // SAFETY: same description contract as the caller's.
+    unsafe { texture_with(device, desc, state, true) }
+}
+
+unsafe fn texture_with(
+    device: &ID3D12Device,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    existing_only: bool,
+) -> Option<ID3D12Resource> {
     if !on() {
         return None;
     }
@@ -712,8 +755,7 @@ pub(crate) unsafe fn texture(
     if info.SizeInBytes == u64::MAX {
         return None;
     }
-    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+    let make = || {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -733,7 +775,17 @@ pub(crate) unsafe fn texture(
             return None;
         }
         heap
-    })?;
+    };
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+    let (piece, heap, again) = {
+        let mut pool = lock(&TEXTURES);
+        let (len, align, tick, ripe) = (info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now());
+        if existing_only {
+            pool.take_existing(len, align, tick, ripe)
+        } else {
+            pool.take_ripe(len, align, tick, ripe, make)
+        }
+    }?;
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
@@ -773,6 +825,24 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pressure_uses_only_ripe_ranges_without_growing() {
+        let mut pool = Pool::new(0);
+        let before = Ripe { started: 5, finished: 4, ahead: 0 };
+        let after = Ripe { finished: 5, ..before };
+        pool.add(10, 5);
+        assert!(pool.take_existing(64 << 10, 64 << 10, 0, before).is_none());
+        let (piece, _, _) = pool.take_existing(BLOCK / 2, 64 << 10, 0, after).unwrap();
+        let _anchor = pool.take_existing(BLOCK / 2, 64 << 10, 0, after).unwrap();
+        assert!(pool.take_existing(64 << 10, 64 << 10, 0, after).is_none());
+        pool.give(piece, 0);
+        assert!(pool.take_existing(64 << 10, 64 << 10, REST - 1, after).is_none());
+        let (reused, heap, _) = pool.take_existing(64 << 10, 64 << 10, REST, after).unwrap();
+        assert_eq!(reused.start, piece.start);
+        assert_eq!(heap, 10);
+        assert_eq!(pool.blocks(), 1);
+    }
 
     #[test]
     fn reusable_bytes_exclude_reserved_and_resting_pieces() {

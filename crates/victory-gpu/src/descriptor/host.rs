@@ -342,6 +342,8 @@ struct Flip {
     /// The frame it was asked in, of a slot that shows nothing of the
     /// texture until then ([`HostHeap::texture_slot_show_after`]).
     late: Option<u64>,
+    /// A pool recovery may replace a null descriptor of this same record.
+    recovered: bool,
     /// When it was asked (`crate::host::now_ms`), for `crate::texlate`.
     asked: u64,
 }
@@ -2544,6 +2546,12 @@ impl HostHeap {
         }
     }
 
+    /// Publish only the record that was staged, once its upload finishes.
+    /// A later record has its own queue entry.
+    pub(crate) fn texture_slot_recovered(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64) {
+        self.defer_flip(list, index, handle, key, Some(crate::frame::current()), true);
+    }
+
     /// What slot `index` shows until the texture the record at `handle` views
     /// is shown. False: it shows it, or there is none.
     fn show_later(&self, index: u32, handle: u64) -> bool {
@@ -2595,7 +2603,7 @@ impl HostHeap {
         let late = Some(crate::frame::current());
         let asked = crate::host::now_ms();
         job.then(move || {
-            let flip = Flip { after: 0, heap, index, handle, key, late, asked };
+            let flip = Flip { after: 0, heap, index, handle, key, late, recovered: false, asked };
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
         });
     }
@@ -2619,11 +2627,15 @@ impl HostHeap {
     }
 
     fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, late: Option<u64>) {
-        let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
+        self.defer_flip(list, index, handle, record_key(handle), late, false);
+    }
+
+    fn defer_flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64, late: Option<u64>, recovered: bool) {
+        let heap = std::ptr::from_ref(self) as usize;
         let asked = crate::host::now_ms();
         list.defer_host(move || {
             let after = crate::host::submissions().0;
-            let flip = Flip { after, heap, index, handle, key, late, asked };
+            let flip = Flip { after, heap, index, handle, key, late, recovered, asked };
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
         });
     }
@@ -2658,7 +2670,7 @@ impl HostHeap {
             let Some(shown) = self.made.get(f.index) else {
                 continue;
             };
-            if shown == f.key {
+            if shown == f.key && (!f.recovered || self.kept_in(f.index).is_some()) {
                 continue;
             }
             // Written again since, or made null: that write is in the queue.
@@ -3645,7 +3657,7 @@ impl HostHeap {
                     self.keep(index, kept.map(Cow::Owned));
                 }
                 let late = Some(crate::frame::current());
-                let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late, asked: crate::host::now_ms() };
+                let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late, recovered: false, asked: crate::host::now_ms() };
                 FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
                 NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 drop(held);

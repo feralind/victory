@@ -1624,6 +1624,18 @@ pub(crate) fn retrying(this: This) -> bool {
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
 fn hosted(this: This, make: bool) -> Option<Made> {
+    let allocation = make.then(|| {
+        if pool_recovery_on() && RIPE_POOL_ONLY.get() == this {
+            TextureAllocation::RipePool
+        } else {
+            TextureAllocation::Default
+        }
+    });
+    hosted_with(this, allocation)
+}
+
+#[cfg(windows)]
+fn hosted_with(this: This, allocation: Option<TextureAllocation>) -> Option<Made> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
     if r.desc.dimension == BUFFER {
@@ -1631,7 +1643,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     if made.is_none() {
-        if !make || refused(r) {
+        let allocation = allocation?;
+        if refused(r) {
             return None;
         }
         let _ = crate::residency::take_out_of_memory();
@@ -1655,7 +1668,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             && r.desc.depth_or_array_size == 1
             && r.desc.mip_levels > 1
             && r.desc.sample_count <= 1;
-        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
+        if allocation == TextureAllocation::Default && shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
             let start = r.data() as u64;
             // What the upload can read: a console layout, no XOR mode
@@ -1666,7 +1679,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
+            let reserved = if partly {
+                host_texture_as(&r.desc, r.host.state, clear, TextureAllocation::Reserved)
+            } else {
+                None
+            };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -1700,9 +1717,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let texture = match texture {
             Some(texture) => Some(texture),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
+            None => host_texture_as(&r.desc.from_level(base), r.host.state, clear, allocation),
         };
         let Some(texture) = texture else {
+            if allocation == TextureAllocation::RipePool {
+                // A fitting piece may return after a flight or a sweep.
+                return None;
+            }
             // Out of memory: asked again once the card may have room (it was
             // refused for good, and stayed without a host copy, #256); any
             // other refusal is for good.
@@ -1788,6 +1809,66 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     }
 }
 
+#[cfg(windows)]
+fn texture_limit() -> Option<u64> {
+    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
+        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
+    })
+}
+
+#[cfg(windows)]
+fn pool_recovery_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TEXTURE_POOL_RECOVERY"))
+}
+
+#[cfg(any(windows, test))]
+fn pool_recovery_below_line(memory: Option<[u64; 4]>, percent: u64, limit: Option<u64>) -> bool {
+    limit.is_none() && memory.is_some_and(|[budget, used, ..]| used < budget / 100 * percent)
+}
+
+/// Existing GPU memory can serve a placed SRV if the reservations alone
+/// close the normal gate. The allocation still requires a fitting ripe
+/// range. A hard texture limit or a full physical budget forbids recovery.
+#[cfg(windows)]
+pub(crate) fn pool_recovery_allowed(memory: Option<[u64; 4]>) -> bool {
+    pool_recovery_on()
+        && crate::pool::on()
+        && !crate::tiles::wanted()
+        && !crate::vram_budget::pressured()
+        && pool_recovery_below_line(memory, room_percent(), texture_limit())
+}
+
+#[cfg(windows)]
+thread_local! {
+    static RIPE_POOL_ONLY: std::cell::Cell<This> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// Keep allocations of the source texture pool-only until recording ends.
+/// Another view can have requested a larger copy since the first lookup.
+#[cfg(windows)]
+pub(crate) struct IndexedPoolAllocation(This);
+
+#[cfg(windows)]
+impl Drop for IndexedPoolAllocation {
+    fn drop(&mut self) {
+        RIPE_POOL_ONLY.set(self.0);
+    }
+}
+
+/// Try the same host texture the normal path makes, using pool memory that
+/// is already allocated. A miss preserves the normal allocation retry state.
+#[cfg(windows)]
+pub(crate) fn try_indexed_ripe_pool(this: This) -> Option<IndexedPoolAllocation> {
+    if !title_fills(this) || alias_of(this).is_some() || crate::texture::host_wrote(this as usize) {
+        return None;
+    }
+    let scoped = IndexedPoolAllocation(RIPE_POOL_ONLY.replace(this));
+    hosted(this, true).map(|_| scoped)
+}
+
 /// Whether more host copies of textures the title fills may be made for
 /// shaders that pick textures by index (`draw.rs` `heap_textures`): always
 /// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
@@ -1799,15 +1880,10 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
-    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let limit = *LIMIT.get_or_init(|| {
-        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
-        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
-    });
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
-    if let Some(limit) = limit {
+    if let Some(limit) = texture_limit() {
         return filled < limit;
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
@@ -2163,7 +2239,10 @@ pub(crate) fn let_go_idle() {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
-            crate::host::vram_keep(budget, used)
+            texture_sweep_policy(
+                crate::host::vram_keep(budget, used), budget, used, room_percent(),
+                pool_recovery_on() && texture_limit().is_none() && !crate::tiles::wanted(),
+            )
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
@@ -2257,6 +2336,19 @@ pub(crate) fn let_go_idle() {
                 first.unwrap_or(0)
             )
         });
+    }
+}
+
+/// While indexed uploads are blocked, consider younger cold copies too.
+/// Keep the existing list and descriptor ownership checks and bound the
+/// extra work to a small batch on the normal sweep.
+#[cfg(any(windows, test))]
+fn texture_sweep_policy(normal: (u64, u64), budget: u64, used: u64, percent: u64, recovery: bool) -> (u64, u64) {
+    let line = budget / 100 * percent;
+    if recovery && line != 0 && used >= line && normal.0 > 1_500 {
+        (1_500, normal.1.min(128 << 20))
+    } else {
+        normal
     }
 }
 
@@ -2532,15 +2624,12 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, false).map(|made| made.0)
 }
 
-/// A host texture like the title's: same description, in GPU memory,
-/// without the console's layout and flags.
 #[cfg(windows)]
-fn host_texture(
-    desc: &ResourceDesc,
-    state: u32,
-    clear: *const c_void,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    host_texture_as(desc, state, clear, false)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextureAllocation {
+    Default,
+    Reserved,
+    RipePool,
 }
 
 #[cfg(all(windows, test))]
@@ -2549,16 +2638,17 @@ thread_local! {
     static FAIL_NEXT: std::cell::Cell<Option<windows::core::HRESULT>> = const { std::cell::Cell::new(None) };
 }
 
-/// [`host_texture`]; `reserved`: without memory of its own, to be given
-/// tiles level by level (`crate::tiles`).
+/// A host texture with the title's shape and the PC layout. Reserved
+/// textures get their memory from the tile pool during uploads.
 #[cfg(windows)]
 fn host_texture_as(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
-    reserved: bool,
+    allocation: TextureAllocation,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     use windows::Win32::Graphics::Direct3D12::*;
+    let reserved = allocation == TextureAllocation::Reserved;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
         return None;
@@ -2629,17 +2719,22 @@ fn host_texture_as(
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
         // SAFETY: the description has the host layout, as below.
         && let Some(t) = unsafe {
-            crate::pool::texture(
-                &host.device,
-                (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32),
-            )
+            let desc = (&raw const d).cast();
+            let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
+            if allocation == TextureAllocation::RipePool {
+                crate::pool::texture_existing(&host.device, desc, state)
+            } else {
+                crate::pool::texture(&host.device, desc, state)
+            }
         }
     {
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
         return Some(t);
+    }
+    if allocation == TextureAllocation::RipePool {
+        return None;
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
@@ -4826,6 +4921,26 @@ float4 lit() : SV_Target { return 1.0; }
         // The resource keeps the heap alive.
         assert_eq!(slot::<Release>(heap, 0x10)(heap), 1);
         assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
+    }
+
+    #[test]
+    fn pool_recovery_respects_the_physical_line_and_explicit_limit() {
+        assert!(pool_recovery_below_line(Some([1000, 899, 0, 0]), 90, None));
+        assert!(!pool_recovery_below_line(Some([1000, 900, 0, 0]), 90, None));
+        assert!(!pool_recovery_below_line(Some([1000, 899, 0, 0]), 90, Some(900)));
+        assert!(!pool_recovery_below_line(None, 90, None));
+        assert!(!pool_recovery_below_line(Some([0, 0, 0, 0]), 90, None));
+    }
+
+    #[test]
+    fn texture_sweep_ages_cold_copies_sooner_only_at_the_room_line() {
+        let normal = (5_000, 512 << 20);
+        let budget = 1000 << 20;
+        assert_eq!(texture_sweep_policy(normal, budget, 899 << 20, 90, true), normal);
+        assert_eq!(texture_sweep_policy(normal, budget, 900 << 20, 90, true), (1_500, 128 << 20));
+        assert_eq!(texture_sweep_policy(normal, budget, 900 << 20, 90, false), normal);
+        let urgent = (1_500, 512 << 20);
+        assert_eq!(texture_sweep_policy(urgent, budget, 950 << 20, 90, true), urgent);
     }
 
     #[test]

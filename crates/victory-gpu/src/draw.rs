@@ -2758,6 +2758,11 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room(memory);
+        let pool_recovery = !room
+            && crate::resource::pool_recovery_allowed(memory)
+            && crate::descriptor::host::show_after();
+        // Bound allocation-info queries and pool searches on a full card.
+        let mut recovery_attempts = 0;
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -3031,11 +3036,19 @@ impl State {
             }
             let mut partly = None;
             let mut there = None;
-            if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
+            let mut recovery_view = None;
+            let handle = heap.handle(index);
+            let (key, current_view) = if pool_recovery && !baking && recovery_attempts < 32 {
+                handle.and_then(crate::descriptor::keyed_view)
+                    .map_or((None, None), |(key, view)| (Some(key), Some(view)))
+            } else {
+                (None, handle.and_then(crate::descriptor::view))
+            };
+            if let Some(View::Placed(false, resource, desc)) = current_view {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(&desc);
-                let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
-                let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
+                let len = crate::resource::placed_bytes_from(&resource, first);
+                let mapped = crate::texture::mapped_bytes(address as *const u8, len.unwrap_or(1) as usize);
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
                     // Streamed out: what the slot showed is let go.
@@ -3045,7 +3058,7 @@ impl State {
                 }
                 host.texture_slot_here(index);
                 there = Some(mapped);
-                if mapped < len {
+                if mapped < len.unwrap_or(1) {
                     if mapped <= host.texture_slot_mapped(index) {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
                         host.texture_slot_later(index, write, frame, most);
@@ -3055,6 +3068,8 @@ impl State {
                         HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
                     }
                     partly = Some(mapped);
+                } else if let (Some(key), Some(handle), Some(_)) = (key, handle, len) {
+                    recovery_view = Some((handle, key, View::Placed(false, resource, desc)));
                 }
             }
             // A texture object the host renders to or writes holds the
@@ -3081,10 +3096,26 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
+            let mut recovered = None;
             if !room {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
-                if !has_its_texture {
+                if !has_its_texture
+                    && recovery_attempts < 32
+                    && let Some((handle, key, view)) = recovery_view
+                {
+                    if !crate::residency::admit_texture_pass(required) {
+                        served = false;
+                        break;
+                    }
+                    recovery_attempts += 1;
+                    if let Some(placed @ View::Shader(resource, _)) = crate::descriptor::host::placed_texture(&view)
+                        && let Some(allocation) = crate::resource::try_indexed_ripe_pool(resource as This)
+                    {
+                        recovered = Some(((handle, key, allocation), view, placed));
+                    }
+                }
+                if !has_its_texture && recovered.is_none() {
                     refused += 1;
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
@@ -3099,13 +3130,15 @@ impl State {
                     }
                     continue;
                 }
-                let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                if n == 1 || n.is_multiple_of(500) {
-                    tracing::info!(
-                        so_far = n,
-                        slot = index,
-                        "a texture already on the card is brought up to date although the card has no room for new ones"
-                    );
+                if has_its_texture {
+                    let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n.is_multiple_of(500) {
+                        tracing::info!(
+                            so_far = n,
+                            slot = index,
+                            "a texture already on the card is brought up to date although the card has no room for new ones"
+                        );
+                    }
                 }
             }
             // (`VICTORY_RESIDENCY=1`: no new host texture or staging while
@@ -3126,15 +3159,25 @@ impl State {
                 && !baking
                 && crate::descriptor::host::show_after()
                 && heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle));
-            let view = heap.handle(index).and_then(|handle| {
-                if shows_other || late { crate::descriptor::view(handle) } else { host.mirror(index, handle, true) }
-            });
+            let (recovery, view, placed) = if let Some((recovery, view, placed)) = recovered {
+                (Some(recovery), Some(view), Some(placed))
+            } else {
+                let view = heap.handle(index).and_then(|handle| {
+                    if shows_other || late { crate::descriptor::view(handle) } else { host.mirror(index, handle, true) }
+                });
+                let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
+                (None, view, placed)
+            };
+            let publish_recovery = || {
+                if let Some((handle, key, _scope)) = &recovery {
+                    host.texture_slot_recovered(list, index, *handle, *key);
+                }
+            };
             let at_once = || {
-                if late && let Some(handle) = heap.handle(index) {
+                if recovery.is_none() && late && let Some(handle) = heap.handle(index) {
                     let _ = host.mirror(index, handle, true);
                 }
             };
-            let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
             let resource = match placed.as_ref().or(view.as_ref()) {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => {
@@ -3184,7 +3227,7 @@ impl State {
             // No host copy for want of the card's memory: the slot stays in
             // the queue and is looked at again once the card may have room
             // (marked done, it was never uploaded, #256).
-            if texture.is_none() && crate::resource::retrying(resource) {
+            if texture.is_none() && (recovery.is_some() || crate::resource::retrying(resource)) {
                 host.texture_slot_held(index, write, frame + 1);
                 continue;
             }
@@ -3215,11 +3258,13 @@ impl State {
             let same = !tabled && crate::texture::unchanged(resource, first);
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
-                if shows_other && let Some(handle) = heap.handle(index) {
+                if recovery.is_some() {
+                    publish_recovery();
+                } else if shows_other && let Some(handle) = heap.handle(index) {
                     let _ = host.mirror(index, handle, true);
                 }
                 // Its bytes are in, or on the way there in a list before.
-                if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
+                if recovery.is_none() && late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
                     if let Some(handle) = heap.handle(index) {
                         host.texture_slot_show_after(list, index, handle);
                     }
@@ -3250,7 +3295,7 @@ impl State {
             }
             // The first upload of a texture no list has used: on a queue of
             // its own, and the slot shows it as soon as that has run.
-            let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
+            let ahead = if recovery.is_none() && late && !tabled && texture.is_some_and(crate::pool::fresh) {
                 crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
             } else {
                 None
@@ -3284,16 +3329,25 @@ impl State {
                 served = false;
                 break;
             }
+            let recovered_stage = recovery.as_ref().and_then(|_| crate::texture::staged(resource, false));
+            if recovery.is_some() && recovered_stage.is_none_or(|(bytes, _)| bytes == 0) {
+                host.texture_slot_next_frame(index, write, frame);
+                continue;
+            }
             if let Some((since, waited, away)) = host.texture_slot_since(index) {
                 use crate::texlate::{Kind, note};
                 note(if waited { Kind::Waited } else { Kind::Ready }, since);
                 note(Kind::Noticed, away);
             }
-            if shows_other && let Some(handle) = heap.handle(index) {
-                host.texture_slot_flip(list, index, handle);
-            }
-            if late && let Some(handle) = heap.handle(index) {
-                host.texture_slot_show_after(list, index, handle);
+            if recovery.is_some() {
+                publish_recovery();
+            } else {
+                if shows_other && let Some(handle) = heap.handle(index) {
+                    host.texture_slot_flip(list, index, handle);
+                }
+                if late && let Some(handle) = heap.handle(index) {
+                    host.texture_slot_show_after(list, index, handle);
+                }
             }
             #[cfg(feature = "diagnostics")]
             if crate::book::on()
@@ -3323,7 +3377,9 @@ impl State {
                 crate::host::log_removal_context();
                 return;
             }
-            let (bytes, whole) = crate::texture::staged(resource, there.is_none()).unwrap_or((0, true));
+            let (bytes, whole) = recovered_stage
+                .or_else(|| crate::texture::staged(resource, there.is_none()))
+                .unwrap_or((0, true));
             // Not all of it there: looked at again next frame, and from
             // then on as a slot with nothing new (a placed texture: until
             // more of it is mapped; a texture object at an address the
@@ -3363,6 +3419,13 @@ impl State {
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
+            if recovery.is_some() && bytes != 0 {
+                static RECOVERED: AtomicU64 = AtomicU64::new(0);
+                let uploads = RECOVERED.fetch_add(1, Ordering::Relaxed) + 1;
+                if uploads.is_power_of_two() {
+                    tracing::info!(frame, slot = index, bytes, uploads, "indexed texture staged using existing VRAM pool space");
+                }
+            }
             match memory {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, Some(snapshot))) => {

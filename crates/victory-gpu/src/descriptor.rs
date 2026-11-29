@@ -1580,6 +1580,13 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     view_at(i, generation)
 }
 
+/// Read the descriptor generation along with the view for deferred publication.
+#[cfg(windows)]
+pub(crate) fn keyed_view(handle: u64) -> Option<(u64, View)> {
+    let [_, i, generation] = record_at(handle)?;
+    Some((u64::from(generation) << 32 | u64::from(i), view_at(i, generation)?))
+}
+
 /// A description of `N` words, if the title passes one.
 fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     // SAFETY: the title passes a description or null.
