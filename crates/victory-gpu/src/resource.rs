@@ -3160,11 +3160,10 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
         .then_some((r.desc.width, r.desc.height, r.desc.format))
 }
 
-/// Texture `this`'s console layout (one plane), where it lies in title
-/// memory and the bytes that layout takes, for `crate::texback`; `None` for
-/// a buffer or a texture with planes.
+/// Texture `this`'s console layout (one plane), address, size and title DXGI
+/// format, for `crate::texback`. Buffers and multiplane textures return `None`.
 #[cfg(windows)]
-pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Layout, usize, usize)> {
+pub(crate) fn title_texture(this: This) -> Option<(texture::Layout, usize, usize, u32)> {
     if this.is_null() {
         return None;
     }
@@ -3176,7 +3175,7 @@ pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Lay
     let [plane] = &t.planes[..] else {
         return None;
     };
-    Some((plane.layout.clone(), r.data() as usize, t.size as usize))
+    Some((plane.layout.clone(), r.data() as usize, t.size as usize, r.desc.format))
 }
 
 /// The bytes of title memory a texture with the resource description

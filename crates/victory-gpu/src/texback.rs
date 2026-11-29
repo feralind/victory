@@ -22,6 +22,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use victory_formats::texture::{Desc, Error, Layout, Swizzle};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::object::This;
@@ -106,19 +107,27 @@ pub(crate) fn remapped(at: usize, len: usize) {
 
 pub(crate) struct Target {
     pub(crate) copy: Arc<crate::resource::HostTexture>,
-    layout: victory_formats::texture::Layout,
+    layout: Layout,
+    title_format: u32,
     ticket: Arc<Ticket>,
 }
 
 impl Target {
     pub(crate) fn new(resource: This) -> Option<Self> {
+        static RENDER_XOR: OnceLock<bool> = OnceLock::new();
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
         let _mapping = crate::watch::title_memory_reading();
-        let (layout, at, size) = crate::resource::title_texture(resource)?;
+        let (mut layout, at, size, title_format) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
+        if layout.desc.swizzle == Swizzle::SW_64KB_R_X
+            && *RENDER_XOR.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_BACK_RENDER_XOR").is_some_and(|v| v == "1"))
+        {
+            use crate::console::{self, Console};
+            layout = layout.with_render_xor(console::current() == Console::SeriesS, at as u64);
+        }
         let ticket = track(resource as usize, at, end);
-        Some(Self { copy, layout, ticket })
+        Some(Self { copy, layout, title_format, ticket })
     }
 
     pub(crate) fn owner(&self) -> usize { self.ticket.owner }
@@ -130,7 +139,8 @@ pub(crate) struct Back {
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
-    layout: victory_formats::texture::Layout,
+    layout: Layout,
+    title_format: u32,
     ticket: Arc<Ticket>,
 }
 
@@ -194,7 +204,10 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Back {
+        buffer, footprints, rows, mips, layout: target.layout,
+        title_format: target.title_format, ticket: target.ticket,
+    })
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
@@ -212,6 +225,7 @@ pub(crate) fn land(back: &Back) {
     }
     let (at, end) = back.range();
     let size = end - at;
+    let d = back.layout.desc;
     let mut tiled = vec![0u8; size];
     // Keep title bytes the subresources do not cover.
     if !crate::host::read_into(at as *const u8, &mut tiled) {
@@ -232,15 +246,36 @@ pub(crate) fn land(back: &Back) {
         // SAFETY: the subresource's part of the mapped buffer.
         let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
         if let Err(e) = back.layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
             // SAFETY: mapped above.
             unsafe { back.buffer.Unmap(0, None) };
+            static FAILURES: Mutex<Vec<(Error, u32, Desc)>> = Mutex::new(Vec::new());
+            let mut failures = FAILURES.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (e, back.title_format, d);
+            if !failures.contains(&key) {
+                failures.push(key);
+                tracing::warn!(
+                    ?e, mip, slice, format = back.title_format, host_format = f.Format.0,
+                    swizzle = d.swizzle.0, dimension = ?d.dimension, width = d.width, height = d.height,
+                    depth_or_array = d.depth, mips = d.mips, samples = d.samples,
+                    bytes = size, address = format_args!("{at:#x}"),
+                    "a texture copied back could not be tiled and title memory was left unchanged"
+                );
+            }
             return;
         }
     }
     // SAFETY: mapped above.
     unsafe { back.buffer.Unmap(0, None) };
+    if d.swizzle == Swizzle::SW_64KB_R_X {
+        static FIRST_RENDER_XOR: std::sync::Once = std::sync::Once::new();
+        FIRST_RENDER_XOR.call_once(|| {
+            tracing::info!(
+                format = back.title_format, swizzle = d.swizzle.0,
+                width = d.width, height = d.height, bytes = size,
+                address = format_args!("{at:#x}"), "render XOR texture readback tiled"
+            );
+        });
+    }
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {

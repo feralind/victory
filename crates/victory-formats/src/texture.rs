@@ -252,6 +252,46 @@ fn spread(bits: &[u32]) -> Vec<u32> {
         .collect()
 }
 
+/// Coordinate-bit masks for GFX10 SW_64KB_R_X (RB+, one sample).
+/// These can XOR several address bits, including within a single axis.
+/// From DexNom's AddrLib tables (570a941), Series X then Series S,
+/// with zero base pipe/bank XOR. Coordinate bits beyond these masks
+/// only select the 64 KiB block.
+fn render_xor_pattern(series_s: bool, element_bytes: u32) -> &'static SwizzlePattern {
+    static PATTERNS: [[OnceLock<SwizzlePattern>; 2]; 2] =
+        [const { [const { OnceLock::new() }; 2] }; 2];
+    let (x, y): (&[u32], &[u32]) = match (series_s, element_bytes) {
+        (false, 4) => (
+            &[4, 8, 0x40, 0x2000, 0x200, 0x800, 0x1400, 0x8100, 0x1000],
+            &[0x10, 0x20, 0x80, 0x4000, 0x300, 0x400, 0x8800, 0x100, 0x1000],
+        ),
+        (false, 8) => (
+            &[8, 0x20, 0x40, 0x4000, 0x200, 0x800, 0x1400, 0x8100, 0x1000],
+            &[0x10, 0x80, 0x2000, 0x8000, 0x300, 0x400, 0x800, 0x100, 0x1000],
+        ),
+        (true, 4) => (
+            &[4, 8, 0x40, 0x800, 0x200, 0x2400, 0x4100, 0x8000],
+            &[0x10, 0x20, 0x80, 0x1000, 0x300, 0x400, 0x8100, 0x4000, 0x2000],
+        ),
+        (true, 8) => (
+            &[8, 0x20, 0x40, 0x1000, 0x200, 0x4400, 0x8100, 0x2000],
+            &[0x10, 0x80, 0x800, 0x2000, 0x300, 0x400, 0x8100, 0x4000],
+        ),
+        _ => return &EMPTY_PATTERN,
+    };
+    PATTERNS[usize::from(series_s)][(element_bytes / 4 - 1) as usize].get_or_init(|| {
+        [x, y, &[]].map(|masks| {
+            (0..1u32 << masks.len())
+                .map(|c| {
+                    masks.iter().enumerate().fold(0, |offset, (bit, &mask)| {
+                        offset ^ (((c >> bit) & 1) * mask)
+                    })
+                })
+                .collect()
+        })
+    })
+}
+
 /// Tables depend only on the micro-tile kind, block size and element size.
 /// Texture extents, mip placement and array slices only affect the base
 /// address, so layouts with the same key can share these immutable tables.
@@ -526,13 +566,31 @@ impl Layout {
         }
     }
 
-    /// Whether [`Layout::offset`] and the copies work for this layout:
-    /// linear and the modes without pipe or bank XOR, single-sampled.
+    /// Opts a single-mip, single-slice 2D render-XOR layout into addressing
+    /// for the chosen console model. A 64 KiB-aligned title address is
+    /// required because the tables assume zero base pipe/bank XOR.
+    pub fn with_render_xor(mut self, series_s: bool, title_address: u64) -> Self {
+        let d = self.desc;
+        if d.swizzle == Swizzle::SW_64KB_R_X {
+            self.pattern = if d.dimension == Dimension::Tex2d
+                && d.depth == 1
+                && d.mips == 1
+                && d.samples == 1
+                && d.block == 1
+                && title_address.is_multiple_of(self.alignment)
+            {
+                render_xor_pattern(series_s, d.element_bytes)
+            } else {
+                &EMPTY_PATTERN
+            };
+        }
+        self
+    }
+
+    /// Whether [`Layout::offset`] and the copies work for this layout.
     ///
-    /// shortcut: no addressing for the XOR modes (`_X`, `_T`) and MSAA;
-    /// they need the GPU's pipe and bank configuration (Series X and S
-    /// differ). Titles use them for render targets and depth, which the
-    /// host renders; add them when a title copies into or out of one.
+    /// XOR layouts are sizing-only by default. [`Layout::with_render_xor`]
+    /// can enable a subset. Multisampled layouts are sizing-only.
     pub fn addressable(&self) -> bool {
         self.desc.swizzle == Swizzle::LINEAR || !self.pattern[0].is_empty()
     }
@@ -570,7 +628,18 @@ impl Layout {
             let row = u64::from(y) * u64::from(m.pitch) + u64::from(x);
             return Ok(base + row * u64::from(self.desc.element_bytes));
         }
+        if self.desc.swizzle == Swizzle::SW_64KB_R_X {
+            return Ok(self.render_xor_offset(m, x, y));
+        }
         Ok(base + self.row(m, y, z) + self.column(m, x))
+    }
+
+    fn render_xor_offset(&self, m: &Mip, x: u32, y: u32) -> u64 {
+        let [w, h, _] = self.block;
+        let block = u64::from(y / h) * u64::from(m.pitch / w) + u64::from(x / w);
+        let [ox, oy, _] = self.pattern;
+        let inside = ox[x as usize & (ox.len() - 1)] ^ oy[y as usize & (oy.len() - 1)];
+        block * self.alignment + u64::from(inside)
     }
 
     /// The part of an address that depends on the row (and depth in a
@@ -712,6 +781,18 @@ impl Layout {
         }
         // All checks are done; the copies below only touch the buffers the
         // checks sized, so an error above leaves `dst` untouched.
+        if self.desc.swizzle == Swizzle::SW_64KB_R_X {
+            // The low four address bits are column bits only, so each
+            // aligned 16-byte run is contiguous, including a partial last run.
+            for y in 0..m.height {
+                for x in (0..m.width).step_by(16 / n) {
+                    let at = x as usize * n;
+                    let tiled = self.render_xor_offset(m, x, y) as usize;
+                    copy_run::<DETILE>(src, dst, tiled, y as usize * row_pitch + at, 16.min(bytes - at));
+                }
+            }
+            return Ok(());
+        }
         if self.desc.swizzle == Swizzle::LINEAR {
             for z in 0..depth {
                 let (s, _) = self.split(first + z);
@@ -1134,6 +1215,85 @@ mod tests {
             block: 1,
             samples: 1,
             swizzle,
+        }
+    }
+
+    #[test]
+    fn render_xor_copies_match_addrlib_and_preserve_padding() {
+        for series_s in [false, true] {
+            for dxgi in [16, 36, 41] {
+                let n = format(dxgi).unwrap().bytes;
+                // FNV-1a of little-endian 32-bit offsets from AddrLib
+                // (GFX10.3, PAL c5e8000), from DexNom's reference.
+                let hashes = match (series_s, n) {
+                    (false, 4) => [0xd455_6429_b544_c925, 0x7a23_0211_6719_e58f],
+                    (false, 8) => [0x30aa_2558_9f79_5b25, 0xb5f4_83c6_ddf1_1404],
+                    (true, 4) => [0xce79_8e86_f5ab_1d25, 0x6cdd_f048_fc97_e768],
+                    (true, 8) => [0xe107_baa8_9506_c525, 0x7b7f_2a81_2bdc_611b],
+                    _ => unreachable!(),
+                };
+                for (w, h, expected_hash) in [
+                    (1, 1, None),
+                    (3, 2, None),
+                    (64, 64, None),
+                    (128, 128, None),
+                    (129, 129, None),
+                    (256, 256, Some(hashes[0])),
+                    (513, 357, Some(hashes[1])),
+                ] {
+                    let d = desc(w, h, 1, n, Swizzle::SW_64KB_R_X);
+                    let layout = Layout::new(&d).unwrap().with_render_xor(series_s, 0x1_0000);
+                    let n = n as usize;
+                    let pitch = (w as usize * n).next_multiple_of(256) + 256;
+                    let mut linear = vec![0x55; pitch * h as usize];
+                    let mut expected = vec![0xee; layout.size as usize];
+                    let mut seen = vec![false; expected.len() / n];
+                    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+                    for y in 0..h {
+                        for x in 0..w {
+                            let offset = layout.offset(0, x, y, 0).unwrap() as u32;
+                            for byte in offset.to_le_bytes() {
+                                hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+                            }
+                            let offset = offset as usize;
+                            assert!(offset.is_multiple_of(n));
+                            assert!(!seen[offset / n], "duplicate offset for ({x}, {y})");
+                            seen[offset / n] = true;
+                            let texel = u64::from(x + y * w).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                            let texel = &texel.to_le_bytes()[..n];
+                            linear[y as usize * pitch + x as usize * n..][..n].copy_from_slice(texel);
+                            expected[offset..][..n].copy_from_slice(texel);
+                        }
+                    }
+                    if let Some(expected_hash) = expected_hash {
+                        assert_eq!(hash, expected_hash, "series S {series_s}, DXGI {dxgi}, {w}x{h}");
+                    }
+                    let mut tiled = vec![0xee; expected.len()];
+                    layout.tile(&mut tiled, 0, 0, &linear, pitch, 0).unwrap();
+                    assert_eq!(tiled, expected);
+                    let mut round_trip = vec![0x55; linear.len()];
+                    layout.detile(&tiled, 0, 0, &mut round_trip, pitch, 0).unwrap();
+                    assert_eq!(round_trip, linear);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn render_xor_rejects_unimplemented_layouts_without_writing() {
+        let d = desc(7, 3, 1, 4, Swizzle::SW_64KB_R_X);
+        for (d, address) in [
+            (d, 0x1_0100),
+            (Desc { mips: 2, ..d }, 0x1_0000),
+            (Desc { depth: 2, ..d }, 0x1_0000),
+            (Desc { samples: 2, ..d }, 0x1_0000),
+            (Desc { element_bytes: 16, ..d }, 0x1_0000),
+            (Desc { swizzle: Swizzle::SW_64KB_D_X, ..d }, 0x1_0000),
+        ] {
+            let layout = Layout::new(&d).unwrap().with_render_xor(false, address);
+            let mut tiled = vec![0xee; layout.size as usize];
+            assert_eq!(layout.tile(&mut tiled, 0, 0, &[0; 768], 256, 0), Err(Error::Unsupported));
+            assert!(tiled.iter().all(|&byte| byte == 0xee));
         }
     }
 
