@@ -959,6 +959,11 @@ extern "system" fn present(
         // The present is sent ahead too: what waits for a value a flight
         // will write runs behind that flight, and nothing is settled here.
         release_held(false);
+        // But the sizes of structures asked for before it are there
+        // (`crate::memory::sizes_by_present`).
+        if crate::memory::sizes_by_present() {
+            crate::host::sizes_landed();
+        }
     }
     // shortcut: what a queue still holds at a present runs now, whatever
     // its fence: a wait is not kept across frames.

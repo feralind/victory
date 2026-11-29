@@ -66,6 +66,8 @@ pub(super) struct Front {
     words: Vec<u64>,
     closed: bool,
     submitted: bool,
+    /// The title's pipeline bound last (for [`dispatch_title`]).
+    pipeline: usize,
 }
 
 impl Drop for Front {
@@ -92,6 +94,7 @@ impl Front {
         self.recording = Some(Arc::new(Recording::new(kind)));
         self.closed = false;
         self.submitted = false;
+        self.pipeline = pipeline as usize;
         self.put(RESET, &[pipeline as u64]);
     }
 
@@ -185,6 +188,9 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// It may ask the structure builder for a structure's size (a dispatch of
+    /// one thread of a builder pipeline; `crate::memory::sizes_by_present`).
+    asks_sizes: AtomicBool,
 }
 
 #[derive(Default)]
@@ -248,7 +254,12 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            asks_sizes: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn asks_sizes(&self) -> bool {
+        self.asks_sizes.load(Relaxed)
     }
 
     pub(crate) fn done(&self) -> bool {
@@ -609,6 +620,35 @@ fn record(handle: u64) -> [u64; RECORD] {
 }
 const RECORD: usize = size_of::<RtvRecord>().div_ceil(8);
 
+/// The title's [`set_pipeline`]: which pipeline the dispatches after it use.
+extern "system" fn set_pipeline_title(this: This, pipeline: This) {
+    set_pipeline(this, pipeline);
+    front(this).pipeline = pipeline as usize;
+}
+
+/// The title's [`dispatch`] and [`dispatch_x`]: one of a single thread of a
+/// builder pipeline may be the builder's program of a structure's size, which
+/// the title reads a frame later ([`Recording::asks_sizes`]). Known here, on
+/// the title's thread, before the list is translated.
+fn one_thread(this: This, threads: [u32; 3]) {
+    let front = front(this);
+    if threads == [1, 1, 1]
+        && crate::memory::sizes_by_present()
+        && crate::pipeline::is_builder(front.pipeline as This)
+        && let Some(recording) = &front.recording
+    {
+        recording.asks_sizes.store(true, Relaxed);
+    }
+}
+extern "system" fn dispatch_title(this: This, x: u32, y: u32, z: u32) {
+    dispatch(this, x, y, z);
+    one_thread(this, [x, y, z]);
+}
+extern "system" fn dispatch_x_title(this: This, x: u32, y: u32, z: u32, flags: u32) {
+    dispatch_x(this, x, y, z, flags);
+    one_thread(this, [x, y, z]);
+}
+
 extern "system" fn list_close(this: This) -> HRESULT {
     front(this).close();
     S_OK
@@ -918,7 +958,7 @@ const MINE: [(usize, *const ()); 50] = [
     (10, list_reset as *const ()),
     (12, draw as *const ()),
     (13, draw_indexed as *const ()),
-    (14, dispatch as *const ()),
+    (14, dispatch_title as *const ()),
     (15, copy_buffer_region as *const ()),
     (16, copy_texture_region as *const ()),
     (17, copy_resource as *const ()),
@@ -928,7 +968,7 @@ const MINE: [(usize, *const ()); 50] = [
     (22, scissors as *const ()),
     (23, blend_factor as *const ()),
     (24, stencil_ref as *const ()),
-    (25, set_pipeline as *const ()),
+    (25, set_pipeline_title as *const ()),
     (26, barrier as *const ()),
     (30, resolve_queries as *const ()),
     (32, heaps as *const ()),
@@ -956,7 +996,7 @@ const MINE: [(usize, *const ()); 50] = [
     (70, write64 as *const ()),
     (71, wait_value as *const ()),
     (72, wait_value64 as *const ()),
-    (78, dispatch_x as *const ()),
+    (78, dispatch_x_title as *const ()),
     (83, copy_texture_region_x as *const ()),
     (84, copy_resource_x as *const ()),
     (98, dispatch_mesh_x as *const ()),

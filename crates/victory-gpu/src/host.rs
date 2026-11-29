@@ -3902,6 +3902,27 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// The last flight sent that asks the structure builder for a structure's
+/// size (`crate::memory::sizes_by_present`; 0: none).
+static SIZES_FLIGHT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Waits until the flights sent so far that ask the structure builder for a
+/// structure's size have landed: the sizes are in title memory.
+pub(crate) fn sizes_landed() {
+    let last = SIZES_FLIGHT.load(Ordering::Acquire);
+    if last == 0 || !late() {
+        return;
+    }
+    if relay() {
+        // In the line's order: those before it land first.
+        relay_wait(WHY_READ, |line| {
+            !line.settling && !line.line.iter().any(|l| matches!(l, Late::Run(f) if f.number <= last))
+        });
+    } else {
+        settle_now(WHY_READ);
+    }
+}
+
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {
@@ -6114,6 +6135,9 @@ impl Host {
         let told = !sent.writes.is_empty();
         let borrowed_upload = apart && sent.handoff.is_none();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+        if crate::memory::sizes_by_present() && order.iter().any(|&i| crate::memory::asks_sizes(lists[i].host())) {
+            SIZES_FLIGHT.fetch_max(sent.number, Ordering::Release);
+        }
         let most = {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, .. } = &mut *line;

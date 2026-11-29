@@ -937,6 +937,35 @@ fn sizes_wait() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_SIZES_WAIT").is_some_and(|v| v == "1"))
 }
 
+/// Whether a present returns only once the sizes of structures the title
+/// asked for before it are in title memory (`VICTORY_BVH_SIZES_BY_PRESENT=1`,
+/// with `VICTORY_BVH_BUILDER=1`; off).
+///
+/// The title reads a size in its next frame (the copies it sizes from them
+/// are recorded early in a frame, the sizes asked for late in the one before:
+/// cap-prison-rt-frames) and does not wait for it. With the title a present
+/// ahead of the thread that sends (`crate::queue::behind`) and the flights
+/// landed after that, the answer came one or two frames late, the title read
+/// the slot's old size (another structure's), took memory of that size, and
+/// the builder's copy, which copies what the structure's header says,
+/// wrote the rest over the structure the title put next (run light-11: 99
+/// of 230 copies; q4-bvhlayout, run R14: 5.16 MiB copied into a gap of
+/// 144 KiB). Waiting for the line alone ([`sizes_wait`]) is too late: the
+/// title has read by then.
+pub(crate) fn sizes_by_present() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+        on("VICTORY_BVH_SIZES_BY_PRESENT") && on("VICTORY_BVH_BUILDER")
+    })
+}
+
+/// Whether `list` asks the builder for a structure's size ([`sizes_wait`] or
+/// [`sizes_by_present`] on).
+pub(crate) fn asks_sizes(list: &HostList) -> bool {
+    list.used(SIZES)
+}
+
 /// Whether a dispatch of the builder is its program of a structure's size:
 /// one thread, the structure's address and what to store (1: the compacted
 /// size) as constants, a small title buffer to store into.
@@ -1041,7 +1070,7 @@ pub(crate) fn ready(
         m.trace.dispatch(frame, list, addresses, written, constants, threads);
     }
     let builds = use_ != Use::Reads;
-    if builds && sizes_wait() && asks_size(written, constants, threads) {
+    if builds && (sizes_wait() || sizes_by_present()) && asks_size(written, constants, threads) {
         list.first_use(SIZES);
     }
     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}

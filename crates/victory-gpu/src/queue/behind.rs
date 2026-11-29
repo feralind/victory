@@ -132,6 +132,8 @@ struct State<W> {
     /// The queue whose entry is being done now (it is no longer in `items`;
     /// what that queue is given stays behind it all the same).
     running: Option<usize>,
+    /// The number of that entry (what is taken along with it comes after it).
+    doing: Option<u64>,
     /// Times a look at the line was asked for, and the last of them that a
     /// whole look has followed.
     asked: u64,
@@ -174,6 +176,7 @@ impl<W: Work> Lane<W> {
                 items: VecDeque::new(),
                 next: 0,
                 running: None,
+                doing: None,
                 asked: 0,
                 served: 0,
                 presents: 0,
@@ -197,8 +200,9 @@ impl<W: Work> Lane<W> {
         state.items.push_back(Entry { number, queue, what, mark });
     }
 
-    /// Adds to the end of the line, and has it looked at.
-    pub(super) fn push(&self, queue: usize, what: impl IntoIterator<Item = W>) {
+    /// Adds to the end of the line, and has it looked at. The number of the
+    /// last entry put in.
+    pub(super) fn push(&self, queue: usize, what: impl IntoIterator<Item = W>) -> u64 {
         let what: Vec<W> = what.into_iter().collect();
         let mark = if what.iter().any(W::runs) && (W::mark_folded_early() || !what.iter().any(W::folded)) {
             W::mark_now()
@@ -210,8 +214,10 @@ impl<W: Work> Lane<W> {
             Self::put(&mut state, queue, what, mark);
         }
         state.asked += 1;
+        let last = state.next.wrapping_sub(1);
         drop(state);
         self.work.notify_one();
+        last
     }
 
     /// Adds `what` if `queue` has anything in the line or being done (or
@@ -254,6 +260,15 @@ impl<W: Work> Lane<W> {
         let ticket = state.asked;
         self.work.notify_one();
         while state.served < ticket {
+            state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Waits until the entries up to number `last` have been done, all their
+    /// parts and what went with them (those that come in later may not be).
+    pub(super) fn wait_through(&self, last: u64) {
+        let mut state = self.lock();
+        while state.doing.is_some_and(|n| n <= last) || state.items.front().is_some_and(|e| e.number <= last) {
             state = self.moved.wait(state).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -378,6 +393,7 @@ impl<W: Work> Lane<W> {
                 return false;
             };
             state.running = Some(entry.queue);
+            state.doing = Some(entry.number);
             entry
         };
         let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
@@ -395,6 +411,7 @@ impl<W: Work> Lane<W> {
             // is found first).
             let mut state = self.lock();
             state.running = None;
+            state.doing = None;
             let at = state.items.iter().position(|e| e.number > entry.number).unwrap_or(state.items.len());
             Self::unfold(&mut state, at, entry);
             drop(state);
@@ -448,6 +465,7 @@ impl<W: Work> Lane<W> {
         {
             let mut state = self.lock();
             state.running = None;
+            state.doing = None;
             state.presents -= usize::from(shows);
             state.runs -= runs;
         }
@@ -887,18 +905,55 @@ pub(super) fn submit(this: This, lists: &[This], title_submit: u64) {
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);
         let round = desc_ready_round().then(|| crate::list::thin::SubmitHeapRound::ask_on_close(&recordings));
-        LANE.push(queue, [Job::Lists(queue, recordings, round, title_submit, trace_lists)]);
+        let asks = crate::memory::sizes_by_present() && recordings.iter().any(|r| r.asks_sizes());
+        let number = LANE.push(queue, [Job::Lists(queue, recordings, round, title_submit, trace_lists)]);
+        if asks {
+            SIZES_ASKED.fetch_max(number + 1, Relaxed);
+        }
         room(before + 1);
         return;
     }
     let jobs = jobs_of(this, lists);
+    let asks = crate::memory::sizes_by_present()
+        && jobs.iter().any(|j| match j {
+            Job::Run(_, taken, _) => taken.iter().any(|l| crate::memory::asks_sizes(l.host())),
+            _ => false,
+        });
     let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
     let before = QUEUED.fetch_add(runs, Relaxed);
     STATS[RUNS].fetch_add(runs, Relaxed);
     STATS[DEPTH].fetch_add(before, Relaxed);
     STATS[DEEPEST].fetch_max(before + runs, Relaxed);
-    LANE.push(queue, jobs);
+    let number = LANE.push(queue, jobs);
+    if asks {
+        SIZES_ASKED.fetch_max(number + 1, Relaxed);
+    }
     room(before + runs);
+}
+
+/// One more than the number of the last entry of the line that asks the
+/// structure builder for a structure's size (0: none), and the microseconds
+/// and times presents waited for those sizes since the last frame-rate line.
+static SIZES_ASKED: AtomicU64 = AtomicU64::new(0);
+static SIZES_WAITED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// At a present, with `crate::memory::sizes_by_present`: the sizes of
+/// structures asked for before it are in title memory when it returns. The
+/// title reads them in its next frame without waiting for anything, and
+/// sizes the copy of the structure from what it reads.
+fn sizes_by_present() {
+    let asked = SIZES_ASKED.load(Relaxed);
+    // (Without forcing, what is before the present may wait for a signal the
+    // title gives after it.)
+    if asked == 0 || !super::forces() {
+        return;
+    }
+    let began = Instant::now();
+    let _waiting = crate::timeline::span("a present waits for the sizes of structures asked for before it");
+    LANE.wait_through(asked - 1);
+    crate::host::sizes_landed();
+    SIZES_WAITED[0].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    SIZES_WAITED[1].fetch_add(1, Relaxed);
 }
 
 /// Waits for room in the line, with `queued` submissions in it.
@@ -980,6 +1035,7 @@ pub(super) fn present(
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     let probe = crate::timeline::hitch::start();
     LANE.wait_presents(frames_most());
+    sizes_by_present();
     let waited = began.elapsed();
     crate::timeline::hitch::finish(probe, "title Present lane join", &LANE as *const _ as u64, shown.frame);
     STATS[AT_PRESENT].fetch_add(waited.as_micros() as u64, Relaxed);
@@ -990,6 +1046,14 @@ pub(super) fn present(
 pub(super) fn line(frames: f64) {
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
     let ms = |i: usize| s[i] / 1000.0 / frames;
+    if crate::memory::sizes_by_present() {
+        let [us, times] = SIZES_WAITED.each_ref().map(|n| n.swap(0, Relaxed) as f64);
+        tracing::info!(
+            "presents waited for the sizes of structures asked for before them (VICTORY_BVH_SIZES_BY_PRESENT), per frame: {:.2} ms, {:.2} times",
+            us / 1000.0 / frames,
+            times / frames
+        );
+    }
     if desc_ready_round() {
         let [early, fallback] = DESC_READY.each_ref().map(|n| n.swap(0, Relaxed) as f64 / frames.max(1.0));
         tracing::info!("descriptor readiness rounds per frame: {early:.1} translated marks, {fallback:.1} unfold fallbacks");
@@ -1029,6 +1093,9 @@ mod tests {
         /// Runs once the gate is open: a submission that takes long.
         Slow(&'static str, Log, Arc<(Mutex<bool>, Condvar)>),
         Signal(usize, u64, Log),
+        /// A submission that stores a value into title memory (the builder's
+        /// program of a structure's size, with its read-back).
+        Store(Arc<AtomicU64>, u64),
         Present(&'static str, Log),
         /// Takes others of its kind, waits that are met, and signals along.
         Group(Vec<&'static str>, Log, Vec<(usize, u64)>),
@@ -1049,7 +1116,7 @@ mod tests {
             matches!(self, T::Present(..))
         }
         fn runs(&self) -> bool {
-            matches!(self, T::Run(..) | T::Folded(..) | T::Slow(..) | T::Group(..))
+            matches!(self, T::Run(..) | T::Folded(..) | T::Slow(..) | T::Group(..) | T::Store(..))
         }
         fn folded(&self) -> bool {
             matches!(self, T::Folded(..))
@@ -1096,6 +1163,7 @@ mod tests {
                     log.lock().unwrap().push(format!("signal {value}"));
                     crate::fence::set(fence as This, value);
                 }
+                T::Store(at, value) => at.store(value, Relaxed),
                 T::Folded(..) => unreachable!("the lane unfolds this job before running it"),
                 T::Group(names, log, signals) => {
                     log.lock().unwrap().push(names.join("+"));
@@ -1138,6 +1206,104 @@ mod tests {
         static MARK_FOLDED_EARLY: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
         /// The marks submissions were done with, by name.
         static MARKS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// A copy of the builder's (`CopyAndCompactBVH`), in 32-bit words: the
+    /// title placed structure A at 0 in a place of `sized` bytes, and the
+    /// structure it put next, B, right behind it (its 64-byte header first);
+    /// the copy writes what A's header says A is, `copied` bytes, whatever
+    /// the place. B's header after it.
+    fn compact_beside_neighbour(sized: u64, copied: u64) -> [u32; 4] {
+        let (sized, copied) = (sized as usize / 4, copied as usize / 4);
+        let mut memory = vec![0u32; sized.max(copied) + 16];
+        memory[sized..sized + 4].copy_from_slice(&[0x8004_0006, 0xb0b0_0001, 0xb0b0_0002, 0xb0b0_0003]);
+        for (i, word) in memory[..copied].iter_mut().enumerate() {
+            *word = 0xa0a0_0000 + i as u32;
+        }
+        memory[sized..sized + 4].try_into().unwrap()
+    }
+
+    /// The title asks for a structure's compacted size (512 bytes; the slot
+    /// still has 256, another structure's), presents, and in its next frame
+    /// reads the slot, takes a place of that size and has the structure
+    /// copied into it, next to another one. With the line a present behind
+    /// the title the slot is read before the asking submission was done, and
+    /// the copy writes A's tail over the neighbour's header (R18's offline
+    /// case of the builder's programs on the RX 9070, here in words); waiting
+    /// at the present for what asked before it ([`Lane::wait_through`]) gives
+    /// the title the size.
+    #[test]
+    fn a_size_asked_before_a_present_is_there_when_the_title_reads_it() {
+        let lane: &'static Lane<T> = Box::leak(Box::new(Lane::new()));
+        std::thread::spawn(|| lane.serve());
+        let log: Log = Default::default();
+        let slot = Arc::new(AtomicU64::new(256));
+        for wait in [false, true] {
+            slot.store(256, Relaxed);
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            // The frame before is still being sent.
+            lane.push(1, [T::Slow("frame before", log.clone(), gate.clone())]);
+            let asked = lane.push(1, [T::Store(slot.clone(), 512)]);
+            lane.push(1, [T::Present("present", log.clone())]);
+            let open = {
+                let gate = gate.clone();
+                move || {
+                    *gate.0.lock().unwrap() = true;
+                    gate.1.notify_all();
+                }
+            };
+            // The title's present.
+            lane.wait_presents(1);
+            let read = if wait {
+                // The frame before is done while the title waits.
+                let opener = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(20));
+                    open();
+                });
+                lane.wait_through(asked);
+                opener.join().unwrap();
+                slot.load(Relaxed)
+            } else {
+                let read = slot.load(Relaxed);
+                open();
+                read
+            };
+            let b = compact_beside_neighbour(read, 512);
+            if wait {
+                assert_eq!(read, 512);
+                assert_eq!(b, [0x8004_0006, 0xb0b0_0001, 0xb0b0_0002, 0xb0b0_0003], "B's header is untouched");
+            } else {
+                assert_eq!(read, 256, "the title reads the slot's old size");
+                assert_eq!(b, [0xa0a0_0040, 0xa0a0_0041, 0xa0a0_0042, 0xa0a0_0043], "A's tail is over B's header");
+            }
+            lane.drain();
+        }
+    }
+
+    /// [`Lane::wait_through`] waits for an entry that is being done (out of
+    /// the line already), not only for those still in it.
+    #[test]
+    fn waiting_through_an_entry_waits_while_it_is_being_done() {
+        let lane: &'static Lane<T> = Box::leak(Box::new(Lane::new()));
+        std::thread::spawn(|| lane.serve());
+        let log: Log = Default::default();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let slow = lane.push(1, [T::Slow("slow", log.clone(), gate.clone())]);
+        while lane.lock().doing.is_none() {
+            std::thread::yield_now();
+        }
+        assert!(lane.lock().items.is_empty());
+        let opener = {
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                *gate.0.lock().unwrap() = true;
+                gate.1.notify_all();
+            })
+        };
+        lane.wait_through(slow);
+        assert_eq!(*log.lock().unwrap(), ["slow"]);
+        opener.join().unwrap();
     }
 
     #[test]
