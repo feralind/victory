@@ -473,6 +473,414 @@ pub(super) fn forward_fills(runs: &[&HostList], written: &[(usize, usize)]) {
     FORWARDED.fetch_add(moves.len() as u64, Ordering::Relaxed);
 }
 
+// Ported from HypeLobbiesHD/ViceLite 0ca0ee1e8d26 (`fill_from_flights`:
+// "forward fills across host flights"), adapted: chosen under the submission
+// lock, gated on title memory, with a verify mode.
+/// Whether a fill of upload memory that waits for flights in the air, because
+/// one declares a write of its bytes, takes them now instead
+/// (`VICTORY_FILL_FORWARD_FLIGHTS=1`; off by default). Only when the newest
+/// thing in the air that writes any of them is a copy at its place that puts
+/// all of them out of its list's upload memory (the source taken on the CPU at
+/// its submission, [`Placed::prepare`]: what the card copies), nothing of its
+/// own submission writes them ahead of the fill, and title memory holds those
+/// very bytes now (else a store of the title's CPU, or through an alias, came
+/// since, or the copy's bytes are not in title memory yet: the wait decides).
+/// What the fill would read once the flights landed is then what the card put
+/// there, which is those bytes; the copy itself stays in its list.
+///
+/// Why: the RT-on diner waits ~32 ms a frame (6 RT off) at one learned
+/// 544-byte fill whose bytes the flight before puts with such a copy
+/// (reports rt1-cost.md, rt1-fill2.md: 300 of 300 blocks join a full copy).
+pub(super) fn flights_forwarding() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_FORWARD_FLIGHTS").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_FILL_FORWARD_FLIGHTS_VERIFY=1` (off by default; wins over
+/// [`flights_forwarding`]): the same fills are chosen and their bytes taken,
+/// but they still wait; when each is done, what it reads is compared with
+/// what it would have been given ([`verify_fill`], [`flights_line`]).
+pub(super) fn flights_verifying() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_FORWARD_FLIGHTS_VERIFY").is_some_and(|v| v == "1"))
+}
+
+/// A list's fills [`forward_from_flights`] chose, until its next submission.
+#[derive(Default)]
+pub(super) struct Forwarded {
+    /// Forwarded: the step, the title memory it read, the bytes it reads now
+    /// (the step's source points at them).
+    taken: Vec<(usize, usize, Box<[u8]>)>,
+    /// Verifying: the step, the bytes it would have read, whether title
+    /// memory held them when chosen.
+    expected: Vec<(usize, Box<[u8]>, bool)>,
+}
+
+/// Why a fill that waits for flights was not forwarded ([`FLIGHT_WHY`]).
+const NONE: usize = 0;
+const WRITTEN: usize = 1;
+const RUN: usize = 2;
+const PARTIAL: usize = 3;
+const NOT_UPLOAD: usize = 4;
+const TITLE: usize = 5;
+const AHEAD: usize = 6;
+const TWICE: usize = 7;
+const BIG: usize = 8;
+const PICKED: usize = 9;
+const WHY_NAMES: [&str; 10] = [
+    "no copy in the air writes it",
+    "written after the newest copy",
+    "a step of ours after the newest copy",
+    "the newest copy puts only part of it",
+    "the newest copy is not out of upload memory",
+    "title memory holds other bytes",
+    "its own submission writes it ahead of it",
+    "its list is named twice",
+    "over 64 KiB",
+    "VICTORY_PICKED_WRITES declares writes no step shows",
+];
+static FLIGHT_WHY: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
+/// Since the last frame line: forwarded (or chosen, verifying), then matched
+/// and mismatched with title memory agreeing when chosen, then without.
+static FLIGHT_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+const CHOSEN: usize = 0;
+const MATCHED: usize = 1;
+const MISMATCHED: usize = 2;
+
+/// The newest of `writers` (in queue order) that writes any of
+/// `[src, src + len)`: where its bytes stand in upload memory if it is a copy
+/// at its place that puts all of them out of upload memory; else why not.
+fn newest_put(writers: &[View], src: usize, len: usize) -> Result<usize, usize> {
+    let end = src + len;
+    let meets = |at: usize, n: usize| n > 0 && at < end && src < at + n;
+    for view in writers.iter().rev() {
+        match *view {
+            View::Put { dst, len: n, from } if meets(dst, n) => {
+                return match from {
+                    _ if !(dst <= src && end <= dst + n) => Err(PARTIAL),
+                    Some(from) => Ok(from + (src - dst)),
+                    None => Err(NOT_UPLOAD),
+                };
+            }
+            View::Writes { at, len: n } if meets(at, n) => return Err(WRITTEN),
+            View::Run => return Err(RUN),
+            _ => {}
+        }
+    }
+    Err(NONE)
+}
+
+/// Whether title memory now (`None`: not all there) holds a copy's bytes.
+fn agrees(title: Option<&[u8]>, copy: &[u8]) -> bool {
+    title == Some(copy)
+}
+
+/// What in the air writes any of `targets` (in order, joined), in queue
+/// order: each flight's lists' steps in order, then what of the flight no step
+/// shows (read-backs, texture read-backs, our copies on the card; with no
+/// lists, a flight of ours, all of it), then each bottom-of-pipe write. The
+/// flights' declared writes are their lists' `GpuWrite` steps (but with
+/// `VICTORY_PICKED_WRITES`, refused before this). Under the line's lock.
+fn in_the_air(line: &Line, targets: &[(usize, usize)]) -> Vec<View> {
+    let meets = |at: usize, n: usize| touches(targets, at, at.saturating_add(n));
+    let mut out = Vec::new();
+    for item in &line.line {
+        if let Late::Run(flight) = item {
+            for &k in &flight.order {
+                let Some(list) = flight.lists.get(k) else {
+                    out.push(View::Run);
+                    continue;
+                };
+                for step in &list.host().deferred().copies {
+                    let view = View::of(step);
+                    let keep = match view {
+                        View::Put { dst, len, .. } => meets(dst, len),
+                        View::Writes { at, len } => meets(at, len),
+                        View::Run => true,
+                        View::Fill { .. } | View::Other => false,
+                    };
+                    if keep {
+                        out.push(view);
+                    }
+                }
+            }
+        }
+        let no_lists = matches!(item, Late::Run(f) if f.order.is_empty());
+        for writer in card_steps::writers_in(std::slice::from_ref(item), |from, to| touches(targets, from, to)) {
+            if no_lists || !matches!(writer.producer_kind(), "gpu_write" | "ordered_copy") {
+                let (from, to) = writer.span();
+                out.push(View::Writes { at: from, len: to - from });
+            }
+        }
+    }
+    out
+}
+
+/// [`flights_forwarding`] or [`flights_verifying`]: under the submission
+/// lock, before anything looks at what the steps of `runs` read, the fills
+/// that wait for flights in the air and can take their bytes now are chosen
+/// (no flight joins the line meanwhile; one that lands leaves it, and then is
+/// not found). Every submission first gives back what the lists' last one
+/// was given: `late` (sent ahead) or not, a list may be submitted again.
+pub(super) fn forward_from_flights(runs: &[&HostList], late: bool) {
+    let verifying = flights_verifying();
+    if !verifying && !flights_forwarding() {
+        return;
+    }
+    // What was forwarded at a list's last submission reads title memory again.
+    for list in runs {
+        let deferred = &mut *list.deferred();
+        let Deferred { copies, forwarded, .. } = deferred;
+        for (i, src, _bytes) in forwarded.taken.drain(..) {
+            if let Some(Step::Fill(_, at, ..)) = copies.get_mut(i) {
+                *at = src;
+            }
+        }
+        forwarded.expected.clear();
+    }
+    if !late {
+        return;
+    }
+    let written = line().written.clone();
+    if written.is_empty() {
+        return;
+    }
+    let refused = |why: usize| FLIGHT_WHY[why].fetch_add(1, Ordering::Relaxed);
+    let lists: Vec<usize> = runs.iter().map(|l| std::ptr::from_ref::<HostList>(l) as usize).collect();
+    // Each: the run's place, the step's place, source, bytes.
+    let mut fills = Vec::new();
+    // What the submission writes ahead of each fill.
+    let mut ahead: Vec<View> = Vec::new();
+    for (k, list) in runs.iter().enumerate() {
+        let twice = lists.iter().filter(|&&l| l == lists[k]).count() > 1;
+        for (i, step) in list.deferred().copies.iter().enumerate() {
+            match View::of(step) {
+                View::Fill { src, len } if len > 0 && read_blocked(&written, src, len) => {
+                    if twice {
+                        refused(TWICE);
+                    } else if len > fill_stage::MAX_FILL {
+                        refused(BIG);
+                    } else if newest_put(&ahead, src, len) != Err(NONE) {
+                        refused(AHEAD);
+                    } else {
+                        fills.push((k, i, src, len));
+                    }
+                }
+                view @ (View::Put { .. } | View::Writes { .. } | View::Run) => ahead.push(view),
+                View::Fill { .. } | View::Other => {}
+            }
+        }
+    }
+    if fills.is_empty() {
+        return;
+    }
+    if crate::picked::on() {
+        FLIGHT_WHY[PICKED].fetch_add(fills.len() as u64, Ordering::Relaxed);
+        return;
+    }
+    let mut targets = Vec::new();
+    join_ranges(&mut targets, fills.iter().map(|&(_, _, src, len)| (src, src + len)));
+    let mut chosen = Vec::with_capacity(fills.len());
+    {
+        let line = line();
+        let air = in_the_air(&line, &targets);
+        for &(k, i, src, len) in &fills {
+            match newest_put(&air, src, len) {
+                Ok(from) => {
+                    let mut bytes = vec![0u8; len].into_boxed_slice();
+                    // SAFETY: the upload memory of a list of a flight still in
+                    // the line, `len` bytes there: a flight's lists are reset
+                    // only once it has left the line ([`land`]), and this lock
+                    // is held.
+                    unsafe { std::ptr::copy_nonoverlapping(from as *const u8, bytes.as_mut_ptr(), len) };
+                    chosen.push((k, i, src, bytes));
+                }
+                Err(why) => {
+                    refused(why);
+                }
+            }
+        }
+    }
+    for (k, i, src, bytes) in chosen {
+        let mut now = vec![0u8; bytes.len()];
+        let agreed = agrees(read_into(src as *const u8, &mut now).then_some(&now[..]), &bytes);
+        let deferred = &mut *runs[k].deferred();
+        if verifying {
+            if !agreed {
+                refused(TITLE);
+            }
+            deferred.forwarded.expected.push((i, bytes, agreed));
+            FLIGHT_STATS[CHOSEN].fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        if !agreed {
+            refused(TITLE);
+            continue;
+        }
+        if let Some(Step::Fill(_, at, ..)) = deferred.copies.get_mut(i)
+            && *at == src
+        {
+            *at = bytes.as_ptr() as usize;
+            deferred.forwarded.taken.push((i, src, bytes));
+            FLIGHT_STATS[CHOSEN].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// [`flights_verifying`], as the fill at `step` of a list (reading `len`
+/// bytes of title memory at `src`) is done after its wait: whether it reads
+/// what it would have been given.
+pub(super) fn verify_fill(forwarded: &Forwarded, step: usize, src: usize, len: usize) {
+    let Some((_, expected, agreed)) = forwarded.expected.iter().find(|e| e.0 == step) else {
+        return;
+    };
+    let mut now = vec![0u8; len];
+    let readable = read_into(src as *const u8, &mut now);
+    let same = readable && *now == **expected;
+    let at = if same { MATCHED } else { MISMATCHED } + if *agreed { 0 } else { 2 };
+    FLIGHT_STATS[at].fetch_add(1, Ordering::Relaxed);
+    static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if same || LOGGED.fetch_add(1, Ordering::Relaxed) >= 16 {
+        return;
+    }
+    let offsets = differing(&now, expected);
+    let shown: Vec<String> = offsets
+        .iter()
+        .take(8)
+        .map(|&(from, to)| format!("+{from:#x}..+{to:#x} (forwarded {:02x?}, waited {:02x?})", &expected[from..to.min(from + 4)], &now[from..to.min(from + 4)]))
+        .collect();
+    tracing::warn!(
+        "fill forward verify mismatch: {len} bytes at {src:#x} (step {step}){}; title memory held the copy's bytes when chosen: {agreed}; {} differing ranges: {}",
+        if readable { "" } else { ", title memory not all there after the wait" },
+        offsets.len(),
+        shown.join(", ")
+    );
+}
+
+/// The byte ranges (from, to) where `a` and `b` differ.
+fn differing(a: &[u8], b: &[u8]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for i in (0..a.len().min(b.len())).filter(|&i| a[i] != b[i]) {
+        match out.last_mut() {
+            Some(last) if last.1 == i => last.1 = i + 1,
+            _ => out.push((i, i + 1)),
+        }
+    }
+    out
+}
+
+/// The frame line's part for [`flights_forwarding`] / [`flights_verifying`]:
+/// counts since the last one (about a second).
+pub(super) fn flights_line() {
+    let verifying = flights_verifying();
+    if !verifying && !flights_forwarding() {
+        return;
+    }
+    let [chosen, matched, mismatched, matched_refused, mismatched_refused] =
+        [0, 1, 2, 3, 4].map(|i| FLIGHT_STATS[i].swap(0, Ordering::Relaxed));
+    let why: Vec<String> = (0..WHY_NAMES.len())
+        .filter_map(|i| {
+            let n = FLIGHT_WHY[i].swap(0, Ordering::Relaxed);
+            (n > 0).then(|| format!("{} {n}", WHY_NAMES[i]))
+        })
+        .collect();
+    let why = if why.is_empty() { "none".to_string() } else { why.join(", ") };
+    if verifying {
+        let compared = matched + mismatched + matched_refused + mismatched_refused;
+        tracing::info!(
+            "fill forward verify: {matched} matched, {mismatched} mismatched (VICTORY_FILL_FORWARD_FLIGHTS_VERIFY=1: the fills VICTORY_FILL_FORWARD_FLIGHTS=1 would forward); \
+             title memory held other bytes when chosen for {matched_refused} more that matched, {mismatched_refused} that mismatched; \
+             {} chosen but not done on the CPU; not chosen: {why}",
+            chosen.saturating_sub(compared)
+        );
+    } else {
+        tracing::info!("fills forwarded across flights (VICTORY_FILL_FORWARD_FLIGHTS=1): {chosen}; not forwarded: {why}");
+    }
+}
+
+/// [`newest_put`] and [`agrees`]: which fill takes the bytes of a copy in the
+/// air, and which waits.
+#[cfg(test)]
+mod flight_tests {
+    use super::{NONE, NOT_UPLOAD, PARTIAL, RUN, View, WRITTEN, agrees, differing, newest_put};
+
+    fn put(dst: usize, len: usize, from: usize) -> View {
+        View::Put { dst, len, from: Some(from) }
+    }
+
+    fn writes(at: usize, len: usize) -> View {
+        View::Writes { at, len }
+    }
+
+    #[test]
+    fn the_last_full_ordered_copy_is_taken() {
+        // An older flight's copy, then a newer flight's: the newer one's bytes.
+        let air = vec![put(0x1000, 0x220, 0x9000), View::Other, put(0x1000, 0x220, 0xa000)];
+        assert_eq!(newest_put(&air, 0x1000, 0x220), Ok(0xa000));
+        // A fill of part of what it puts, at its offset.
+        assert_eq!(newest_put(&air, 0x1020, 0x20), Ok(0xa020));
+        // Its own declared (ordered) write comes ahead of it in its list.
+        let air = vec![writes(0x1000, 0x220), put(0x1000, 0x220, 0x9000)];
+        assert_eq!(newest_put(&air, 0x1000, 0x220), Ok(0x9000));
+        // Fills and reads in the air write nothing of title memory.
+        let air = vec![put(0x1000, 0x220, 0x9000), View::Fill { src: 0x1000, len: 0x220 }, View::Other];
+        assert_eq!(newest_put(&air, 0x1000, 0x220), Ok(0x9000));
+        // Writes elsewhere leave it standing.
+        let air = vec![put(0x1000, 0x220, 0x9000), writes(0x1220, 4), writes(0xffc, 4)];
+        assert_eq!(newest_put(&air, 0x1000, 0x220), Ok(0x9000));
+    }
+
+    #[test]
+    fn partial_copies_wait() {
+        // The newest copy puts only part of the fill's bytes.
+        let air = vec![put(0x1000, 0x220, 0x9000), put(0x1100, 0x20, 0xa000)];
+        assert_eq!(newest_put(&air, 0x1000, 0x220), Err(PARTIAL));
+        // A copy that ends short of the fill's end.
+        assert_eq!(newest_put(&[put(0x1000, 0x200, 0x9000)], 0x1000, 0x220), Err(PARTIAL));
+        // A full copy behind a partial one is the newest: taken.
+        let air = vec![put(0x1100, 0x20, 0xa000), put(0x1000, 0x220, 0x9000)];
+        assert_eq!(newest_put(&air, 0x1000, 0x220), Ok(0x9000));
+        // Out of a host copy (shaders write the source), not upload memory.
+        let air = vec![View::Put { dst: 0x1000, len: 0x220, from: None }];
+        assert_eq!(newest_put(&air, 0x1000, 0x220), Err(NOT_UPLOAD));
+        // Nothing in the air writes it.
+        assert_eq!(newest_put(&[put(0x2000, 0x220, 0x9000)], 0x1000, 0x220), Err(NONE));
+        assert_eq!(newest_put(&[], 0x1000, 0x220), Err(NONE));
+    }
+
+    #[test]
+    fn interleaved_writes_wait() {
+        // After the copy: a CPU buffer copy into it, a shader's declared write,
+        // a read-back or bottom-of-pipe write (all `Writes`), one byte of it.
+        for at in [0x1000, 0x121f, 0x10c0] {
+            let air = vec![put(0x1000, 0x220, 0x9000), writes(at, 1)];
+            assert_eq!(newest_put(&air, 0x1000, 0x220), Err(WRITTEN), "{at:#x}");
+        }
+        // A step of ours after it may write anything.
+        let air = vec![put(0x1000, 0x220, 0x9000), View::Run];
+        assert_eq!(newest_put(&air, 0x1000, 0x220), Err(RUN));
+        // Ahead of the copy they are overwritten by it.
+        let air = vec![View::Run, writes(0x1000, 0x220), put(0x1000, 0x220, 0x9000)];
+        assert_eq!(newest_put(&air, 0x1000, 0x220), Ok(0x9000));
+        // The fill's own submission ahead of it: anything there that writes
+        // it, a copy too, is refused (the caller asks for exactly `NONE`).
+        assert_ne!(newest_put(&[writes(0x1010, 4)], 0x1000, 0x220), Err(NONE));
+        assert_ne!(newest_put(&[put(0x1000, 0x220, 0x9000)], 0x1000, 0x220), Err(NONE));
+    }
+
+    #[test]
+    fn a_title_cpu_store_since_the_copy_waits() {
+        let copy = [0x12u8, 0, 0, 0];
+        assert!(agrees(Some(&[0x12, 0, 0, 0]), &copy));
+        // The title's CPU (or an alias) stored another value since.
+        assert!(!agrees(Some(&[0x34, 0, 0, 0]), &copy));
+        // Title memory not all there.
+        assert!(!agrees(None, &copy));
+        assert_eq!(differing(&[1, 2, 3, 4, 5], &[1, 9, 9, 4, 0]), vec![(1, 3), (4, 5)]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// What copies with two sides cost to make (ignored: a measurement for

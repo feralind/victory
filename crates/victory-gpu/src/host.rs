@@ -2717,6 +2717,9 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// Fills given a copy's bytes out of a flight in the air
+    /// ([`place::forward_from_flights`]), until the next submission.
+    forwarded: place::Forwarded,
 }
 
 impl Deferred {
@@ -6582,6 +6585,10 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
         stage.next("submit: steps given to the card");
+        // Fills waiting for a copy in a flight take its bytes, under this
+        // lock (`VICTORY_FILL_FORWARD_FLIGHTS`, off by default); those of the
+        // lists' last submission read title memory again, waited for or not.
+        place::forward_from_flights(runs, late);
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -9073,6 +9080,8 @@ impl HostList {
                         copies += 1;
                     }
                     crate::port::filled(src, len);
+                    // (`VICTORY_FILL_FORWARD_FLIGHTS_VERIFY`: nothing to compare is an empty look.)
+                    place::verify_fill(&deferred.forwarded, i, src, len);
                     let verify = verify_fills.filter(|plan| plan.includes(dst, src, len));
                     if verify.is_none() && wide_fills() {
                         if len == fill_trace::SIZE && fill_trace::on() && fill_trace::selected(src) {
@@ -11038,6 +11047,7 @@ impl Meter {
                     place::FORWARDED.swap(0, Ordering::Relaxed) as f64 / frames
                 );
             }
+            place::flights_line();
             upq::line(frames);
             rec::line(frames);
             #[cfg(feature = "diagnostics")]
