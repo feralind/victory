@@ -35,6 +35,12 @@
 //!   in its padding (as pull request #53 did). That one is not safe: at 0.5
 //!   on Series S (run res-6) FidelityFX's jitter phase count came back 0 and
 //!   the title divided by it (+0x28f03e8) 49 s in.
+//! - **UI canvas.** With a sub-4K output override on Series X,
+//!   `VICTORY_UI_FIT=4` publishes 3840x2160 to the UI size pair
+//!   (+0x92d7924/+0x92d7928). The title uses that pair for the offscreen
+//!   UI color target (+0x1edc2b4), its depth/stencil attachment and UI
+//!   viewports. The native-render path shares scene depth, so it keeps the
+//!   output size. The separate display plane keeps its configured size.
 //! - **Upscaler.** `VICTORY_UPSCALER=<kind>` makes the picker return
 //!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX.
 
@@ -102,11 +108,11 @@ pub fn asked_upscaler() -> Option<u32> {
     kind
 }
 
-/// `VICTORY_UI_FIT=1,2,3`: choose any of the three UI size probes.
+/// `VICTORY_UI_FIT=1,2,3,4`: select UI size overrides.
 /// Unset and 0 disable them. A malformed list is rejected in full.
 #[cfg(any(windows, test))]
-fn parse_ui_fit(spec: &str) -> Option<[bool; 3]> {
-    let mut probes = [false; 3];
+fn parse_ui_fit(spec: &str) -> Option<[bool; 4]> {
+    let mut probes = [false; 4];
     if spec.trim() == "0" {
         return Some(probes);
     }
@@ -115,11 +121,17 @@ fn parse_ui_fit(spec: &str) -> Option<[bool; 3]> {
             "1" => 0,
             "2" => 1,
             "3" => 2,
+            "4" => 3,
             _ => return None,
         };
         probes[index] = true;
     }
     Some(probes)
+}
+
+#[cfg(any(windows, test))]
+fn wants_ui_canvas(series_x: bool, output: Option<(u32, u32)>) -> bool {
+    series_x && output.is_some_and(|(w, h)| w < 3840 && h < 2160)
 }
 
 /// A place to change: its offset in the image and the bytes there
@@ -174,6 +186,28 @@ const UI_SCALEFORM: Site = Site {
     at: 0x5b1337b,
     what: "UI probe 3 Scaleform wrapper dimensions",
     bytes: &[0x49, 0xbf, 0x00, 0x0f, 0x00, 0x00, 0x70, 0x08, 0x00, 0x00], // mov r15, 2160:3840
+};
+
+// The UI dimensions are published after the scene and upscaler sizes.
+#[cfg(any(windows, test))]
+const UI_CANVAS: Site = Site {
+    at: 0x1de410a,
+    what: "offscreen UI canvas",
+    bytes: &[
+        0x48, 0x8d, 0x86, 0x34, 0x01, 0x00, 0x00, // lea rax, [rsi+134h]
+        0x48, 0x81, 0xc6, 0x38, 0x01, 0x00, 0x00, // add rsi, 138h
+        0x80, 0x3d, 0xd5, 0xf7, 0xb5, 0x08, 0x00, // cmp byte [display UI plane], 0
+        0x49, 0x0f, 0x44, 0xc7, 0x49, 0x0f, 0x44, 0xf6, // cmove rax, r15 ; cmove rsi, r14
+        0x8b, 0x00, 0x89, 0x05, 0xf5, 0x37, 0x4f, 0x07, // mov eax, [rax] ; mov [UI width], eax
+        0x8b, 0x06, 0x89, 0x05, 0xf1, 0x37, 0x4f, 0x07, // mov eax, [rsi] ; mov [UI height], eax
+    ],
+};
+
+#[cfg(any(windows, test))]
+const UI_CANVAS_MODE: Site = Site {
+    at: 0x615c100,
+    what: "4K display mode size",
+    bytes: &[0x00, 0x0f, 0x00, 0x00, 0x70, 0x08, 0x00, 0x00],
 };
 
 /// +0x22434a0 from +0x224352b to +0x2243568: the settings' size handed to
@@ -342,6 +376,32 @@ fn ui_scaleform_code() -> Vec<u8> {
     c
 }
 
+/// Publish the UI size using a single packed pair. When rendering at
+/// the output size the title can reuse scene depth, so keep the original
+/// canvas in that case. The separate display plane always keeps its own size.
+#[cfg(any(windows, test))]
+fn ui_canvas_code() -> Vec<u8> {
+    const SCENE_RENDER_SIZE: usize = 0x99fecf8;
+    const DISPLAY_UI_PLANE: usize = 0xa9438f4;
+    const UI_SIZE: usize = 0x92d7924;
+
+    let at = UI_CANVAS.at;
+    let mut c = vec![0x48, 0x8b, 0x86, 0x14, 0x01, 0x00, 0x00]; // mov rax, [rsi+114h]
+    c.extend([0x48, 0x3b, 0x05]); // cmp rax, [scene render size]
+    c.extend(rel(SCENE_RENDER_SIZE, at + c.len() + 4));
+    c.extend([0x74, 0x07, 0x48, 0x8b, 0x05]); // je plane ; mov rax, [4K mode size]
+    c.extend(rel(UI_CANVAS_MODE.at, at + c.len() + 4));
+    c.extend([0x80, 0x3d]); // plane: cmp byte [display UI plane], 0
+    c.extend(rel(DISPLAY_UI_PLANE, at + c.len() + 5));
+    c.extend([
+        0x00,
+        0x48, 0x0f, 0x45, 0x86, 0x34, 0x01, 0x00, 0x00, // cmovne rax, [rsi+134h]
+        0x48, 0x89, 0x05, // mov [UI size], rax
+    ]);
+    c.extend(rel(UI_SIZE, at + c.len() + 4));
+    c
+}
+
 /// What goes at [`OUTPUT`] for `width` x `height` (the same length).
 pub fn output_code(width: u32, height: u32) -> Vec<u8> {
     let at = OUTPUT.at;
@@ -446,9 +506,10 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet.
 #[cfg(windows)]
-pub unsafe fn apply_asked(base: usize, size: usize) {
+pub unsafe fn apply_asked(base: usize, size: usize, series_x: bool) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
-    if let Some((w, h)) = asked_output() {
+    let output = asked_output();
+    if let Some((w, h)) = output {
         asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
         if (w, h) != (3840, 2160) {
             asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
@@ -465,7 +526,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     }
     match std::env::var("VICTORY_UI_FIT") {
         Ok(spec) => {
-            if let Some([viewport, texture, scaleform]) = parse_ui_fit(&spec) {
+            if let Some([viewport, texture, scaleform, canvas]) = parse_ui_fit(&spec) {
                 if viewport {
                     asked.push((
                         &UI_VIEWPORT,
@@ -487,20 +548,36 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
                         "live output wrapper size".into(),
                     ));
                 }
+                if canvas && wants_ui_canvas(series_x, output) {
+                    asked.push((&UI_CANVAS, ui_canvas_code(), "3840x2160".into()));
+                }
             } else {
                 eprintln!(
-                    "VIctory: VICTORY_UI_FIT={spec}: expected 0 or a comma-separated list of 1, 2, 3"
+                    "VIctory: VICTORY_UI_FIT={spec}: expected 0 or a comma-separated list of 1, 2, 3, 4"
                 );
             }
         }
         Err(std::env::VarError::NotPresent) => (),
         Err(std::env::VarError::NotUnicode(_)) => {
-            eprintln!("VIctory: VICTORY_UI_FIT: expected 0 or a comma-separated list of 1, 2, 3")
+            eprintln!("VIctory: VICTORY_UI_FIT: expected 0 or a comma-separated list of 1, 2, 3, 4")
         }
     }
+    let mut output_patched = false;
     for (site, code, value) in asked {
+        let done = if site.at == UI_CANVAS.at && !output_patched {
+            Patched::Failed("the output size patch was not applied")
         // SAFETY: the caller's promise.
-        let done = unsafe { write(base, size, site, &code) };
+        } else if site.at == UI_CANVAS.at
+            && unsafe { matches(base, size, &UI_CANVAS_MODE) } != Patched::Done
+        {
+            Patched::Failed("the title's 4K display mode bytes differ")
+        } else {
+            // SAFETY: the caller's promise.
+            unsafe { write(base, size, site, &code) }
+        };
+        if site.at == OUTPUT.at {
+            output_patched = done == Patched::Done;
+        }
         let offset = format!("{:#x}", site.at);
         match done {
             Patched::Done => tracing::info!(site = %offset, what = site.what, value, "resolution: patched"),
@@ -520,15 +597,42 @@ mod tests {
 
     #[test]
     fn ui_fit_switch_selects_a_set_of_probes() {
-        assert_eq!(parse_ui_fit("0"), Some([false, false, false]));
-        assert_eq!(parse_ui_fit("1"), Some([true, false, false]));
-        assert_eq!(parse_ui_fit("2"), Some([false, true, false]));
-        assert_eq!(parse_ui_fit("3"), Some([false, false, true]));
-        assert_eq!(parse_ui_fit(" 3, 1, 3 "), Some([true, false, true]));
-        assert_eq!(parse_ui_fit("1,2,3"), Some([true; 3]));
-        for bad in ["", "1,", ",3", "1,,2", "1,4", "0,1", "12"] {
+        assert_eq!(parse_ui_fit("0"), Some([false; 4]));
+        assert_eq!(parse_ui_fit("1"), Some([true, false, false, false]));
+        assert_eq!(parse_ui_fit("2"), Some([false, true, false, false]));
+        assert_eq!(parse_ui_fit("3"), Some([false, false, true, false]));
+        assert_eq!(parse_ui_fit("4"), Some([false, false, false, true]));
+        assert_eq!(parse_ui_fit(" 3, 1, 3 "), Some([true, false, true, false]));
+        assert_eq!(parse_ui_fit("1,2,3,4"), Some([true; 4]));
+        for bad in ["", "1,", ",3", "1,,2", "1,5", "0,1", "12"] {
             assert_eq!(parse_ui_fit(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn ui_canvas_requires_a_sub_4k_series_x_output_override() {
+        assert!(!wants_ui_canvas(true, None));
+        for mode in MODES {
+            assert!(!wants_ui_canvas(false, Some(mode)));
+            assert_eq!(wants_ui_canvas(true, Some(mode)), mode != (3840, 2160));
+        }
+    }
+
+    #[test]
+    fn ui_canvas_code_sets_only_the_ui_dimensions() {
+        let code = ui_canvas_code();
+        assert_eq!(code.len(), UI_CANVAS.bytes.len());
+        assert_eq!(UI_CANVAS.at + code.len(), 0x1de4137);
+        assert_eq!(UI_CANVAS_MODE.bytes, [0x00, 0x0f, 0x00, 0x00, 0x70, 0x08, 0x00, 0x00]);
+        assert_eq!(
+            code,
+            [
+                0x48, 0x8b, 0x86, 0x14, 0x01, 0x00, 0x00, 0x48, 0x3b, 0x05, 0xe0, 0xab, 0xc1, 0x07,
+                0x74, 0x07, 0x48, 0x8b, 0x05, 0xdf, 0x7f, 0x37, 0x04, 0x80, 0x3d, 0xcc, 0xf7, 0xb5,
+                0x08, 0x00, 0x48, 0x0f, 0x45, 0x86, 0x34, 0x01, 0x00, 0x00, 0x48, 0x89, 0x05, 0xed,
+                0x37, 0x4f, 0x07,
+            ]
+        );
     }
 
     #[test]
