@@ -277,6 +277,7 @@ pub(crate) fn land(back: &Back) {
         });
     }
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+    crate::texnotice::note(at, size, "gpu_texture_copyback");
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
         tracing::info!(copied, bytes = size, "texture readback landed");

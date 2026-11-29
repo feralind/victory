@@ -1758,10 +1758,14 @@ impl UploadPrints {
     }
 }
 
-/// A successful XG tile filled this span. Tell the indexed pass about the
-/// written bytes at this address and at each tracked alias.
+/// A successful XG tile filled this span. Record the writer for diagnostics
+/// and, with completed writes enabled, tell the indexed pass at every alias.
 pub fn xg_write_completed(at: usize, bytes: usize) {
     use std::sync::atomic::Ordering::Relaxed;
+    crate::texnotice::note(at, bytes, "xg_cpu_tile");
+    if !completed_writes() {
+        return;
+    }
     COMPLETED_WRITES[3].fetch_add(1, Relaxed);
     crate::descriptor::host::remapped(at, bytes);
     let end = at.saturating_add(bytes);
@@ -1774,8 +1778,9 @@ pub fn xg_write_completed(at: usize, bytes: usize) {
     }
 }
 
-/// Count the existing completion notices without adding another wakeup.
-pub fn dstorage_write_completed() {
+/// Record DirectStorage writes irrespective of which notice mode is active.
+pub fn dstorage_write_completed(at: usize, len: usize, physical: bool) {
+    crate::texnotice::note(at, len, if physical { "directstorage_physical" } else { "directstorage_address" });
     if completed_writes() {
         COMPLETED_WRITES[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }

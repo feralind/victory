@@ -403,7 +403,7 @@ extern "system" fn copy_into(
         tracing::warn!(?r, desc = ?c.desc, subresource, "copy into a texture failed");
     } else {
         #[cfg(windows)]
-        if victory_gpu::texture_completed_writes() {
+        if victory_gpu::texture_completed_writes() || victory_gpu::texture_notice_log() {
             let start = tiled.as_ptr() as usize;
             let (offset, bytes) = written_span(a.layout, a.mip, a.slice);
             victory_gpu::xg_write_completed(start + offset, bytes);

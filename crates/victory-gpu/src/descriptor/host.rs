@@ -1002,6 +1002,8 @@ struct Waiting {
     /// unchanged, and the frame of the upload. A fingerprint of 0: none.
     checked: (u64, u64, u64, u8, u64),
     snapshot: Option<std::sync::Arc<crate::texture::UploadSnapshot>>,
+    /// Time the upload for this fingerprint was recorded, when observed.
+    upload_ms: Option<std::num::NonZeroU64>,
     /// When the slot first waited for this (`crate::host::now_ms`), for
     /// `crate::texlate`: kept over writes until it is brought up to date;
     /// and whether it waited for its memory meanwhile.
@@ -1095,7 +1097,7 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         let (since, waited, away) = self.kept(index);
-        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), snapshot: None, since, waited, away });
+        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), snapshot: None, upload_ms: None, since, waited, away });
     }
 
     /// What a slot written again keeps of its wait.
@@ -1268,7 +1270,7 @@ impl TextureQueue {
         let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
         let (since, waited, away) = self.kept(index);
-        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), snapshot: None, since, waited, away });
+        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), snapshot: None, upload_ms: None, since, waited, away });
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -2107,9 +2109,15 @@ impl HostHeap {
         looks: u8,
         uploaded: u64,
         live: bool,
+        recorded_upload: bool,
     ) {
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         textures.recheck(index, write, due, at, print, looks, uploaded, live);
+        if recorded_upload && crate::texnotice::log_enabled()
+            && let Some(w) = textures.same(index, write)
+        {
+            w.upload_ms = std::num::NonZeroU64::new(crate::host::now_ms().saturating_add(1));
+        }
     }
 
     /// Start a recheck from the bytes used by the upload. A newer write
@@ -2122,6 +2130,9 @@ impl HostHeap {
         textures.recheck(index, write, frame + 1, at, 1, 0, frame, live);
         if let Some(w) = textures.same(index, write) {
             w.snapshot = Some(snapshot);
+            if crate::texnotice::log_enabled() {
+                w.upload_ms = std::num::NonZeroU64::new(crate::host::now_ms().saturating_add(1));
+            }
         }
     }
 
@@ -2136,10 +2147,11 @@ impl HostHeap {
     pub(crate) fn texture_slot_checked(
         &self,
         index: u32,
-    ) -> Option<((u64, u64, u64, u8, u64, bool), Option<std::sync::Arc<crate::texture::UploadSnapshot>>)> {
+    ) -> Option<((u64, u64, u64, u8, u64, bool), Option<std::sync::Arc<crate::texture::UploadSnapshot>>, Option<u64>)> {
         let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         let checked = textures.checked(index)?;
-        Some((checked, textures.slots.get(&index)?.snapshot.clone()))
+        let waiting = textures.slots.get(&index)?;
+        Some((checked, waiting.snapshot.clone(), waiting.upload_ms.map(|ms| ms.get() - 1)))
     }
 
     /// Nothing to upload at title slot `index` now (its memory is not

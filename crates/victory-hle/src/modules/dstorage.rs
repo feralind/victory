@@ -1691,7 +1691,7 @@ fn into_destination(
         let filled = fill(out).map(drop);
         drop(writing);
         if filled.is_ok() {
-            victory_gpu::dstorage_write_completed();
+            victory_gpu::dstorage_write_completed(request.destination as usize, len, false);
         }
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).

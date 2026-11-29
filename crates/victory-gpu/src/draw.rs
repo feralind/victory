@@ -2916,7 +2916,7 @@ impl State {
             // textures had each of them looked at every fourth frame: 5.2
             // million looks in a run of 1 million, run lg3.)
             let mut by_guards: Option<(u8, u64)> = None;
-            if let Some(((at, len, mut print, looks, uploaded, was_live), snapshot)) =
+            if let Some(((at, len, mut print, looks, uploaded, was_live), snapshot, upload_ms)) =
                 host.texture_slot_checked(index)
             {
                 let stats = &crate::texture::COMPLETED_WRITES;
@@ -2961,13 +2961,13 @@ impl State {
                             let next = frame + 1;
                             let looks = looks + 1;
                             host.texture_slot_recheck(
-                                index, write, next, (at, len), print, looks, uploaded, true,
+                                index, write, next, (at, len), print, looks, uploaded, true, false,
                             );
                         } else {
                             let print = crate::texture::fingerprint(at, len);
                             let next = frame + RECHECK_FRAMES[1];
                             host.texture_slot_recheck(
-                                index, write, next, (at, len), print, 1, uploaded, false,
+                                index, write, next, (at, len), print, 1, uploaded, false, false,
                             );
                         }
                         continue;
@@ -2986,6 +2986,7 @@ impl State {
                             looks.saturating_add(u8::from(!last)),
                             uploaded,
                             false,
+                            false,
                         ),
                         None => host.texture_slot_done(index, write, None),
                     }
@@ -2998,7 +2999,12 @@ impl State {
                     live = live_textures();
                 }
                 let n = if print != 0 { HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed) } else { 0 };
-                if print != 0 && by_guards.is_none() && (n < 200 || n.is_multiple_of(1000)) {
+                if print != 0 && by_guards.is_none() && crate::texnotice::log_enabled() {
+                    crate::texnotice::mismatch(
+                        heap.handle(index), index, at, len, upload_ms,
+                        frame.saturating_sub(uploaded), looks, n + 1,
+                    );
+                } else if print != 0 && by_guards.is_none() && (n < 200 || n.is_multiple_of(1000)) {
                     // Whether its pages are the title's at other addresses
                     // too: what is written there is told of there alone.
                     let elsewhere = crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize);
@@ -3163,6 +3169,14 @@ impl State {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
+            // Arm the source before the digest or staging read. A guard
+            // notification may find equal bytes, but must still re-arm.
+            if crate::texnotice::guard_enabled() && !tabled && partly.is_none()
+                && there.is_some_and(|bytes| bytes <= crate::watch::PAGE as u64)
+                && let Some((at, len)) = crate::texture::title_span(resource, first)
+            {
+                crate::watch::arm_indexed_texture(at as usize, len as usize);
+            }
             let same = !tabled && crate::texture::unchanged(resource, first);
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
@@ -3188,7 +3202,7 @@ impl State {
                             crate::texture::WRITTEN_SAME.fetch_add(1, Ordering::Relaxed);
                         }
                         host.texture_slot_recheck(
-                            index, write, frame + wait, (at, len), print, looks, frame, live,
+                            index, write, frame + wait, (at, len), print, looks, frame, live, false,
                         );
                     }
                     None => host.texture_slot_done(index, write, again),
@@ -3322,7 +3336,7 @@ impl State {
                 Some(((at, len), None)) => {
                     let print = crate::texture::fingerprint_for(at, len, live);
                     host.texture_slot_recheck(
-                        index, write, frame + again_in, (at, len), print, 0, frame, live,
+                        index, write, frame + again_in, (at, len), print, 0, frame, live, true,
                     );
                 }
                 None => host.texture_slot_done(index, write, again),

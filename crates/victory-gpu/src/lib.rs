@@ -25,6 +25,8 @@ mod lightprobe;
 #[cfg(windows)]
 mod texlate;
 #[cfg(windows)]
+mod texnotice;
+#[cfg(windows)]
 mod texstore;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
@@ -172,6 +174,8 @@ pub fn frames_begun() -> u64 {
 pub use inplace::{title_memory_freeing, title_memory_quiesce, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
 pub use texture::{completed_writes as texture_completed_writes, dstorage_write_completed, xg_write_completed};
+#[cfg(windows)]
+pub use texnotice::log_enabled as texture_notice_log;
 #[cfg(windows)]
 pub use watch::{
     view_watch, kernel_writing, title_memory_allocated, title_memory_freed, title_memory_unguarded, title_placeholder_released, title_placeholder_reserved, title_memory_reading, title_memory_remapped,

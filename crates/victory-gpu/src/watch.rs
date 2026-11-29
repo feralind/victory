@@ -861,6 +861,11 @@ fn query_write_watch(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             }
         }
         drop(found);
+        if crate::texnotice::log_enabled() {
+            for &(page, _) in &pages {
+                crate::texnotice::note(page * PAGE, PAGE, "write_watch_observed");
+            }
+        }
         if full_watch() {
             with_other_views(first, last, &mut pages);
             given_back(first, last, &mut pages);
@@ -2271,6 +2276,7 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
     };
     let _change = ProofChange::begin();
     put(page.wrapping_sub(block * BLOCK));
+    crate::texnotice::note(block * BLOCK, BLOCK, "cpu_beside_guard");
     count.fetch_add(weight, Relaxed);
     for view in shown.iter().filter(|&&view| view != 0) {
         BESIDE.set(view / BLOCK);
@@ -2376,6 +2382,7 @@ static TOLD_BLOCKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// 56 and more, one 1,476; a cap black and a shirt in patches for seconds
 /// after a cutscene began).
 fn tell_textures(block: usize, views: Option<Vec<usize>>) {
+    crate::texnotice::note(block * BLOCK, BLOCK, "cpu_guard_open");
     if !crate::toggled!("VICTORY_GUARD_TELLS") {
         return;
     }
@@ -3134,6 +3141,7 @@ impl std::hash::Hasher for PageHash {
 
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
+    crate::texnotice::note(at, len, "gpu_buffer_copyback_begin");
     {
         let frame = crate::frame::current();
         let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);
@@ -3168,6 +3176,11 @@ pub(crate) fn landing(at: usize, len: usize) {
 /// Returns the note's number, and for each 64 KiB block noted the number of
 /// the block's last write before (0: none is known).
 pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, Vec<(usize, u64)>) {
+    if crate::texnotice::log_enabled() {
+        for &(at, len) in spans {
+            crate::texnotice::note(at, len, "gpu_buffer_copyback");
+        }
+    }
     let _change = ProofChange::begin();
     let mut before = Vec::with_capacity(spans.len());
     let noted;
@@ -3259,6 +3272,26 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
     let g = guards();
     (at / BLOCK..=(at + len - 1) / BLOCK)
         .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
+}
+
+/// Ask the normal write tracker to guard a one-block indexed texture
+/// source. Native mapped views need the protection to generate a notice.
+/// A remap in progress or an ineligible view keeps the fingerprint fallback.
+pub(crate) fn arm_indexed_texture(at: usize, len: usize) -> bool {
+    let Some(end) = at.checked_add(len).filter(|&end| end > at) else {
+        return false;
+    };
+    if at / BLOCK != (end - 1) / BLOCK {
+        return false;
+    }
+    let Some(_mapping) = title_memory_reading_now() else {
+        return false;
+    };
+    if !readable_view(at) {
+        return false;
+    }
+    let _ = writes(at, end, true);
+    PROTECTED.any(at / BLOCK, at / BLOCK + 1)
 }
 
 /// For view memory: the pages of `[start, end)`'s blocks written since
@@ -4122,7 +4155,7 @@ fn came_back(at: usize, write: bool) -> bool {
 }
 
 /// Whether `at` is in a committed page of a view that can be read.
-fn readable_view(at: usize) -> bool {
+pub(crate) fn readable_view(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
     };
@@ -5718,6 +5751,30 @@ mod tests {
         assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(1)]));
         assert_eq!(guard(guarded, guarded + SIZE), Some(Vec::new()));
         drop_views(section, &[guarded, other], SIZE);
+    }
+
+    #[test]
+    fn indexed_texture_guard_notices_writes_and_rearms() {
+        const SIZE: usize = 2 * BLOCK;
+        let (section, texture, alias) = two_views(SIZE);
+        let pending = |block| {
+            TOLD_BLOCKS.lock().unwrap().iter().filter(|&&b| b == block).count()
+        };
+        let block = texture / BLOCK + 1;
+        assert!(!arm_indexed_texture(texture + BLOCK - 1, 2));
+        assert!(!arm_indexed_texture(texture, 0));
+        for (view, value) in [(alias, 11u8), (texture, 22)] {
+            let before = pending(block);
+            assert!(arm_indexed_texture(texture + BLOCK, 55_552));
+            assert!(!guards_any(texture, BLOCK));
+            assert!(guards_any(alias + BLOCK, 1));
+            // SAFETY: this byte is in a live view, opened by the guard handler.
+            unsafe { ((view + BLOCK + 4) as *mut u8).write_volatile(value) };
+            assert_eq!(pending(block), before + 1);
+            // SAFETY: this live view shares the written page.
+            assert_eq!(unsafe { ((texture + BLOCK + 4) as *const u8).read_volatile() }, value);
+        }
+        drop_views(section, &[texture, alias], SIZE);
     }
 
     /// A view of guarded pages is mapped anew: it is writable, so the

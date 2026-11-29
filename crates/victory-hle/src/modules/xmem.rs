@@ -1173,7 +1173,7 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
         return;
     }
     for (at, bytes) in shown_at(pages, offset, len) {
-        victory_gpu::dstorage_write_completed();
+        victory_gpu::dstorage_write_completed(at, bytes, true);
         if stream_notice() {
             victory_gpu::kernel_will_write(at, bytes);
         } else {
