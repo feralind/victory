@@ -4764,6 +4764,19 @@ impl Shadow {
         self.changes_only.store(true, Ordering::Relaxed);
     }
 
+    /// Stage a private directory/arena range populated by the submit lane.
+    /// Force the packed payload; for other ranges preserve GPU-written
+    /// dwords the CPU hasn't changed.
+    pub(crate) fn stage_landed_bvh(&self, from: usize, len: usize, whole: bool) {
+        debug_assert!(self.window && self.changes_only.load(Ordering::Relaxed));
+        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if whole {
+            self.copy(from, from + len);
+        } else {
+            self.take(from, from + len, true);
+        }
+    }
+
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
     pub(crate) fn resend(&self, from: usize, to: usize) {
         self.card_changed(from, to);

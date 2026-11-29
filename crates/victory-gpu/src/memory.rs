@@ -226,6 +226,18 @@ unsafe impl Send for Memory {}
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 
+/// Stage the bytes written at submission before the card copies are taken.
+fn stage_landed_bvh() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_BVH_STAGE_LANDED");
+        if on {
+            tracing::info!("by-address BVH landings stage bytes before upload (VICTORY_BVH_STAGE_LANDED=1)");
+        }
+        on
+    })
+}
+
 /// What a draw binds.
 pub(crate) struct Ready {
     pub(crate) directory: u64,
@@ -426,7 +438,7 @@ impl Memory {
 
     /// The packed structure at `address` is gone: the pages it alone had are
     /// given back.
-    fn gone(&mut self, address: u64) {
+    fn gone(&mut self, address: u64, stage: bool) {
         let Some(packed) = self.packed.remove(&address) else { return };
         for page in address / PAGE..=(address + packed.len - 1) / PAGE {
             let Some(held) = self.pages.get_mut(&page) else { continue };
@@ -434,8 +446,12 @@ impl Memory {
             if held.owners == 0 && held.theirs {
                 self.free.push((held.copy, held.at));
                 self.pages.remove(&page);
+                let entry = self.entry(page);
                 // SAFETY: an entry of the directory, under the mutex.
-                unsafe { self.entry(page).write_volatile(0) };
+                unsafe { entry.write_volatile(0) };
+                if stage {
+                    self.stage_entry(entry);
+                }
             }
         }
         self.stats.gone += 1;
@@ -473,7 +489,7 @@ impl Memory {
                     break;
                 }
             } else if !self.there(address) {
-                self.gone(address);
+                self.gone(address, false);
             }
         }
     }
@@ -582,11 +598,12 @@ impl Memory {
         if !crate::texture::committed((page * PAGE) as *const u8, PAGE as usize) {
             return;
         }
+        let stage = stage_landed_bvh();
         let Some((len, header)) = self.packed_at(address) else {
             // Anything else: what came since its page was first taken.
             for page in page..=(address + VIEW - 1) / PAGE {
                 if self.pages.get(&page).is_some_and(|h| h.born + YOUNG >= self.frame) {
-                    self.take(page, 0, PAGE as usize, false);
+                    self.take(page, 0, PAGE as usize, false, stage);
                 }
             }
             return;
@@ -598,7 +615,7 @@ impl Memory {
                 return;
             }
             if known.header != header {
-                self.gone(address);
+                self.gone(address, stage);
             }
         }
         let last = (address + len - 1) / PAGE;
@@ -607,7 +624,7 @@ impl Memory {
             self.packed_order.push(address);
             for page in page..=last {
                 let new = self.copy_of(page).is_none();
-                if new && !self.place(page) {
+                if new && !self.place(page, stage) {
                     continue;
                 }
                 if let Some(held) = self.pages.get_mut(&page) {
@@ -620,7 +637,7 @@ impl Memory {
         for page in page..=last {
             let from = address.max(page * PAGE) - page * PAGE;
             let to = (address + len).min((page + 1) * PAGE) - page * PAGE;
-            self.take(page, from as usize, to as usize, true);
+            self.take(page, from as usize, to as usize, true, stage);
         }
         self.stats.packed += 1;
     }
@@ -628,7 +645,7 @@ impl Memory {
     /// A place in an arena for a page of committed title memory, at a
     /// submission: only one there is already (the list brings up the arenas
     /// it knew when it was recorded).
-    fn place(&mut self, page: u64) -> bool {
+    fn place(&mut self, page: u64, stage: bool) -> bool {
         if page < 0x1_0000
             || page >= u64::from(MEMORY_PAGES) - 1
             || !crate::texture::committed((page * PAGE) as *const u8, PAGE as usize)
@@ -640,15 +657,25 @@ impl Memory {
             return false;
         };
         self.hold(page, at, copy);
-        crate::watch::wrote(self.entry(page) as usize, 8);
-        self.take(page, 0, PAGE as usize, true);
+        let entry = self.entry(page);
+        if stage {
+            self.stage_entry(entry);
+        } else {
+            crate::watch::wrote(entry as usize, 8);
+        }
+        self.take(page, 0, PAGE as usize, true, stage);
         true
+    }
+
+    fn stage_entry(&self, entry: *mut u32) {
+        crate::watch::wrote(entry as usize, 8);
+        self.directory.1.stage_landed_bvh(entry as usize, 8, false);
     }
 
     /// Bytes `from..to` of `page` from title memory into its arena's page, at
     /// a submission; `whole`: sent whether they differ from those last taken
     /// or not.
-    fn take(&mut self, page: u64, from: usize, to: usize, whole: bool) {
+    fn take(&mut self, page: u64, from: usize, to: usize, whole: bool, stage: bool) {
         let Some(held) = self.pages.get(&page) else { return };
         let shadow = &self.copies[held.copy];
         let base = held.at - shadow.span().0 as usize;
@@ -665,7 +692,11 @@ impl Memory {
             }
             at += n;
         }
-        if whole {
+        if stage {
+            // A front refresh may have been taken before this host callback.
+            // Stage these bytes before the next card upload can use them.
+            shadow.stage_landed_bvh(held.at + from, to - from, whole);
+        } else if whole {
             shadow.resend(base + from, base + to);
         }
     }
