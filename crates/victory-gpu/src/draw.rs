@@ -2876,6 +2876,7 @@ impl State {
         let began = std::time::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
+        let gpu_source_enabled = crate::texnotice::gpu_source_enabled();
         for (index, write) in due {
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 served = false;
@@ -2918,6 +2919,9 @@ impl State {
             let mut by_guards: Option<(u8, u64)> = None;
             if let Some(((at, len, mut print, looks, uploaded, was_live), snapshot, upload_ms)) =
                 host.texture_slot_checked(index)
+                && !(gpu_source_enabled
+                    && heap.handle(index).and_then(crate::descriptor::view)
+                        .as_ref().and_then(crate::texnotice::known_gpu_source).is_some())
             {
                 let stats = &crate::texture::COMPLETED_WRITES;
                 if let Some(snapshot) = &snapshot {
@@ -2929,7 +2933,7 @@ impl State {
                         // The list may still be in flight or may never be
                         // submitted. Bound the wait so the slot can retry.
                         None if frame.saturating_sub(uploaded) < 120 => {
-                            host.texture_slot_wait_for_snapshot(index, write, frame);
+                            host.texture_slot_next_frame(index, write, frame);
                             continue;
                         }
                         _ => {
@@ -3142,6 +3146,37 @@ impl State {
             if list.bc_uav_read(resource) {
                 crate::list::ensure_state(list, resource, SHADER_RESOURCE);
                 at_once();
+                host.texture_slot_done(index, write, None);
+                continue;
+            }
+            if gpu_source_enabled
+                && let Some(source) = crate::texture::indexed_gpu_source(resource)
+            {
+                if let crate::texture::IndexedGpuSource::Alias(producer) = source
+                    && !crate::texture::alias(list, resource, producer)
+                {
+                    // Retry the GPU copy without importing title bytes.
+                    host.texture_slot_next_frame(index, write, frame);
+                    continue;
+                }
+                crate::list::ensure_state(list, resource, SHADER_RESOURCE);
+                if let Some(handle) = heap.handle(index) {
+                    if shows_other {
+                        host.texture_slot_flip(list, index, handle);
+                    } else if late {
+                        host.texture_slot_show_after(list, index, handle);
+                    }
+                }
+                if crate::texnotice::log_enabled() {
+                    static SOURCED: AtomicU64 = AtomicU64::new(0);
+                    let sourced = SOURCED.fetch_add(1, Ordering::Relaxed) + 1;
+                    if sourced == 1 || sourced.is_multiple_of(128) {
+                        tracing::info!(
+                            target: "victory_gpu::texnotice", slot = index, ?source, sourced,
+                            "TEX_NOTICE_GPU: indexed texture uses GPU contents"
+                        );
+                    }
+                }
                 host.texture_slot_done(index, write, None);
                 continue;
             }

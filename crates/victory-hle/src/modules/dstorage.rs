@@ -1688,10 +1688,10 @@ fn into_destination(
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        let filled = fill(out).map(drop);
+        let filled = fill(out);
         drop(writing);
-        if filled.is_ok() {
-            victory_gpu::dstorage_write_completed(request.destination as usize, len, false);
+        if let Ok(produced) = filled {
+            victory_gpu::dstorage_write_completed(request.destination as usize, produced, false);
         }
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
@@ -1700,7 +1700,7 @@ fn into_destination(
         } else {
             victory_gpu::title_memory_written(request.destination as usize, len, false);
         }
-        return filled;
+        return filled.map(drop);
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let list = request.destination.cast();
@@ -1739,9 +1739,9 @@ fn into_pages(
     // The fallback copies the produced bytes run by run, including across
     // chunks of the same physical allocation.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
-        let filled = fill(window.bytes()).map(drop);
-        super::xmem::pages_written(pages, offset, len);
-        return filled;
+        let filled = fill(window.bytes());
+        super::xmem::pages_written(pages, offset, len, filled.unwrap_or(0));
+        return filled.map(drop);
     }
     let mut data = vec![0; len];
     let n = fill(&mut data)?;
@@ -1761,7 +1761,7 @@ fn into_pages(
         written = super::xmem::write_physical(pages, offset, &data[..n]);
     }
     if written {
-        super::xmem::pages_written(pages, offset, n);
+        super::xmem::pages_written(pages, offset, n, n);
         if tries > 0 {
             tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
         }

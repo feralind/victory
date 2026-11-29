@@ -870,6 +870,25 @@ pub(crate) fn page_written(at: usize, len: usize) {
 /// texture pass last took the ranges ([`remapped`]).
 static REMAPPED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
+/// DirectStorage bytes already present when the callback ran.
+static STREAM_COMPLETED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+pub(crate) fn stream_completed(at: usize, len: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (start, end) = (at as u64, at.saturating_add(len) as u64);
+    if end <= start || end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
+        return;
+    }
+    let mut ranges = STREAM_COMPLETED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(last) = ranges.last_mut()
+        && last.0 <= start && start <= last.1
+    {
+        last.1 = last.1.max(end);
+    } else {
+        ranges.push((start, end));
+    }
+}
+
 /// The lowest start and the highest end of any span of [`Spans`] so far
 /// (the start is `u64::MAX` until there is one): what the runtime does to
 /// memory outside is none of the texture pass's business.
@@ -2062,7 +2081,8 @@ impl HostHeap {
     pub(crate) fn texture_news(&self) -> (u64, bool) {
         let writes = self.textures.lock().unwrap_or_else(|e| e.into_inner()).writes;
         let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN))
+        let completed = crate::texnotice::stream_complete_enabled() && noted(&STREAM_COMPLETED);
+        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || completed)
     }
 
     /// Every title slot of the queue that is due at `frame`, and whether
@@ -2136,7 +2156,7 @@ impl HostHeap {
         }
     }
 
-    pub(crate) fn texture_slot_wait_for_snapshot(&self, index: u32, write: u64, frame: u64) {
+    pub(crate) fn texture_slot_next_frame(&self, index: u32, write: u64, frame: u64) {
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(w) = textures.same(index, write) {
             w.due = frame + 1;
@@ -2191,24 +2211,61 @@ impl HostHeap {
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         self.texture_slots_page_written(frame);
-        let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
-        if ranges.is_empty() {
+        let ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
+        let completed = if crate::texnotice::stream_complete_enabled() {
+            std::mem::take(&mut *STREAM_COMPLETED.lock().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            Vec::new()
+        };
+        let count = self.invalidate_texture_ranges(ranges, completed, frame);
+        STALE[3].fetch_add(count as u64, Relaxed);
+        count
+    }
+
+    fn invalidate_texture_ranges(
+        &self, mut remapped: Vec<(u64, u64)>, mut completed: Vec<(u64, u64)>, frame: u64,
+    ) -> usize {
+        if remapped.is_empty() && completed.is_empty() {
             return 0;
         }
-        join(&mut ranges);
-        let mut slots: Vec<u32> = {
-            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            ranges.iter().flat_map(|&(start, end)| placed.slots_in(start, end)).collect()
+        let slots_of = |ranges: &mut Vec<_>| -> Vec<u32> {
+            join(ranges);
+            let mut slots: Vec<_> = {
+                let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+                ranges.iter().flat_map(|&(start, end)| placed.slots_in(start, end)).collect()
+            };
+            slots.sort_unstable();
+            slots.dedup();
+            slots.retain(|&slot| !self.tabled_lately(slot, frame));
+            slots
         };
-        slots.sort_unstable();
-        slots.dedup();
-        slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        let mut remapped = if remapped.is_empty() { Vec::new() } else { slots_of(&mut remapped) };
+        let completed = if completed.is_empty() { Vec::new() } else { slots_of(&mut completed) };
+        if !completed.is_empty() {
+            remapped.retain(|slot| completed.binary_search(slot).is_err());
+        }
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        for &slot in &slots {
+        for &slot in &remapped {
             textures.changed(slot, frame, frame + 1);
         }
-        STALE[3].fetch_add(slots.len() as u64, Relaxed);
-        slots.len()
+        for &slot in &completed {
+            textures.changed(slot, frame, frame);
+        }
+        drop(textures);
+        if !completed.is_empty() && crate::texnotice::log_enabled() {
+            static SCHEDULED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            use std::sync::atomic::Ordering::Relaxed;
+            let slots = completed.len() as u64;
+            let previous = SCHEDULED.fetch_add(slots, Relaxed);
+            let scheduled = previous + slots;
+            if previous == 0 || scheduled / 128 != previous / 128 {
+                tracing::info!(
+                    target: "victory_gpu::texnotice", frame, slots, scheduled,
+                    "TEX_NOTICE_STREAM: DirectStorage completion made indexed slots due"
+                );
+            }
+        }
+        remapped.len() + completed.len()
     }
 
     /// Makes the slots of the textures filled with less than was mapped
@@ -6651,6 +6708,41 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert_eq!(heap.slots_written_under(&written, 60, true), [1, 1, 1]);
         assert_eq!(slots(61), []);
         assert_eq!(slots(62), [1]);
+    }
+
+    #[test]
+    fn a_stream_completion_makes_overlapping_slots_due_now_and_retires_the_old_look() {
+        let heap = HostHeap::new(false, 8).expect("host heap");
+        let at = 0x7fec_0000_0000u64;
+        let view = |address: u64| {
+            let mut desc = [0u32; 16];
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc)
+        };
+        let next = at + 0x10_0000;
+        assert!(heap.note_buffer(1, Some(&view(at)), false).is_empty());
+        assert!(heap.note_buffer(2, Some(&view(next)), false).is_empty());
+        let due = heap.texture_slots_due(u64::MAX, 8).0;
+        let write = |index| due.iter().find(|&&(slot, _)| slot == index).unwrap().1;
+        let old = write(1);
+        heap.texture_slot_recheck(1, old, 90, (at, 0x1000), 3, 0, 40, false, false);
+        heap.texture_slot_recheck(2, write(2), 90, (next, 0x1000), 4, 0, 40, false, false);
+
+        // One completion in the tail of slot 1, also reported by the
+        // ordinary notification. Slot 2 has only an ordinary notice.
+        assert_eq!(
+            heap.invalidate_texture_ranges(vec![(at, at + 0x1000), (next, next + 0x1000)],
+                vec![(at + 0x800, at + 0x900)], 50),
+            2
+        );
+        let ready = heap.texture_slots_due(50, 8).0;
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].0, 1);
+        assert_ne!(ready[0].1, old);
+        assert!(heap.texture_slot_checked(1).is_none());
+        heap.texture_slot_done(1, old, None);
+        assert_eq!(heap.texture_slots_due(50, 8).0, ready);
+        assert_eq!(heap.texture_slots_due(51, 8).0.len(), 2);
     }
 
     /// `VICTORY_STALE_TEXTURES=0`: nothing is ever stale, and a view that

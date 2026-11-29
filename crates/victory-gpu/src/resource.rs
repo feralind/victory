@@ -4840,6 +4840,37 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn indexed_gpu_source_requires_a_backing_write_or_a_compatible_producer() {
+        use crate::texture::{IndexedGpuSource, host_written, indexed_gpu_source};
+
+        let address = 0x7f10_2345_0000;
+        let words = [3u32, 0, 0, 0, 64, 0, 64, 0x1_0001, 41, 1, 0, 0x105, 0, 0];
+        let view = texture_at(address, &words).unwrap();
+        let other_view = texture_at(address + KIB_64, &words).unwrap();
+        assert_eq!(indexed_gpu_source(view), None);
+
+        // Same image and texel width with unordered access.
+        let mut producer_desc = unsafe { words.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+        producer_desc.flags = 4;
+        let mut producer = std::ptr::null();
+        assert_eq!(
+            create_at_address(
+                std::ptr::null(), address, &producer_desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut producer,
+            ),
+            S_OK
+        );
+        assert_eq!(indexed_gpu_source(view), Some(IndexedGpuSource::Alias(producer)));
+        assert_eq!(indexed_gpu_source(other_view), None);
+        host_written(other_view);
+        assert_eq!(indexed_gpu_source(other_view), Some(IndexedGpuSource::Backing));
+        crate::texture::forget(other_view as usize);
+
+        assert_eq!(slot::<Release>(producer, 0x10)(producer), 0);
+        assert_eq!(indexed_gpu_source(view), None);
+    }
+
     /// A placed texture viewed from a later level has a host copy of that
     /// and the smaller levels; a view from an earlier one gets another.
     #[cfg(windows)]

@@ -315,6 +315,14 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if !new_source && before.is_none() {
         return true;
     }
+    if crate::texnotice::gpu_source_enabled()
+        && let Some(copy) = crate::resource::made_copy(placed).filter(|copy| &copy.texture == to)
+    {
+        // An earlier CPU upload on the copy queue must land before the
+        // GPU alias copy. Its CPU digest no longer describes this backing.
+        ahead::listed(&copy);
+        copy.holds.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
     card_writes(list, placed, to, None);
     crate::list::ensure_state(list, placed, COPY_DEST);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
@@ -664,6 +672,22 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .is_some_and(|set| set.contains(&resource))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IndexedGpuSource {
+    Backing,
+    Alias(This),
+}
+
+/// Use the same producer identity as regular table reads. Physical page
+/// aliases alone tell us nothing about which host resource holds the texels.
+pub(crate) fn indexed_gpu_source(resource: This) -> Option<IndexedGpuSource> {
+    if host_wrote(resource as usize) {
+        Some(IndexedGpuSource::Backing)
+    } else {
+        crate::resource::alias_of(resource).map(IndexedGpuSource::Alias)
+    }
 }
 
 /// The title released a resource.
@@ -1783,6 +1807,22 @@ pub fn dstorage_write_completed(at: usize, len: usize, physical: bool) {
     crate::texnotice::note(at, len, if physical { "directstorage_physical" } else { "directstorage_address" });
     if completed_writes() {
         COMPLETED_WRITES[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    if len == 0 || !crate::texnotice::stream_complete_enabled() {
+        return;
+    }
+    crate::descriptor::host::stream_completed(at, len);
+    if !physical {
+        // The physical path already publishes every title address from the
+        // page table. An address write needs to expand its mapped aliases.
+        let end = at.saturating_add(len);
+        for (page, aliases) in crate::inplace::shared_pages(at, end, usize::MAX) {
+            let start = at.max(page);
+            let stop = end.min(page + crate::watch::PAGE);
+            for alias in aliases {
+                crate::descriptor::host::stream_completed(alias + (start - page), stop - start);
+            }
+        }
     }
 }
 

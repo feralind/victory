@@ -1168,12 +1168,19 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
 /// is copied again. Call when the bytes are there.
 /// `VICTORY_STREAM_NOTICE=0`: not told; what is then done is
 /// `VICTORY_PAGE_WRITES`' to say (`victory_gpu::title_memory_written`).
-pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
+pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize, produced: usize) {
     if len == 0 {
         return;
     }
+    if produced != 0 && produced != len {
+        for (at, bytes) in shown_at(pages, offset, produced) {
+            victory_gpu::dstorage_write_completed(at, bytes, true);
+        }
+    }
     for (at, bytes) in shown_at(pages, offset, len) {
-        victory_gpu::dstorage_write_completed(at, bytes, true);
+        if produced == len {
+            victory_gpu::dstorage_write_completed(at, bytes, true);
+        }
         if stream_notice() {
             victory_gpu::kernel_will_write(at, bytes);
         } else {

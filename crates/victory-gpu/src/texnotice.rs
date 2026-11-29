@@ -15,6 +15,31 @@ pub(crate) fn guard_enabled() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_TEX_NOTICE_GUARD"))
 }
 
+/// Prefer an existing GPU backing or a compatible GPU producer for indexed textures.
+pub(crate) fn gpu_source_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TEX_NOTICE_GPU_SOURCE"))
+}
+
+/// Make completed DirectStorage ranges due on the first indexed pass that sees them.
+pub(crate) fn stream_complete_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TEX_NOTICE_STREAM_COMPLETE"))
+}
+
+/// The backing of a shader view already resolved by a prior look.
+pub(crate) fn known_gpu_source(view: &View) -> Option<crate::texture::IndexedGpuSource> {
+    let resource = match view {
+        View::Placed(false, words, desc) => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            crate::resource::placed_known(address, words)?
+        }
+        View::Shader(resource, _) => *resource as crate::object::This,
+        _ => return None,
+    };
+    crate::texture::indexed_gpu_source(resource)
+}
+
 #[derive(Clone, Copy)]
 struct Write {
     start: usize,
@@ -112,23 +137,26 @@ pub(crate) fn mismatch(
     let writer_after_upload = writer.zip(upload_ms).map(|(w, t)| w.ms > t);
     let upload_age_ms = upload_ms.map(|ms| now.saturating_sub(ms));
     let view = handle.and_then(descriptor::view);
-    let (view_kind, resource_desc, first_mip) = match view {
-        Some(View::Placed(false, words, desc)) if (u64::from(desc[10]) | u64::from(desc[11]) << 32) == at => {
+    let (view_kind, resource_desc, first_mip, view_address) = match &view {
+        Some(View::Placed(false, words, desc)) => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
             // SAFETY: the placed record holds the ResourceDesc in these 56 bytes.
             let resource_desc = unsafe { words.as_ptr().cast::<crate::resource::ResourceDesc>().read_unaligned() };
-            ("placed", Some(resource_desc), crate::resource::first_mip(&desc))
+            ("placed", Some(resource_desc), crate::resource::first_mip(desc), address)
         }
         Some(View::Shader(resource, desc)) => {
-            let resource_desc = crate::resource::texture_memory(resource as crate::object::This)
-                .filter(|(memory, _)| *memory as u64 == at)
-                .map(|(_, desc)| desc);
-            ("object", resource_desc, desc.as_ref().map_or(0, |d| crate::resource::first_mip(d)))
+            let resource = *resource as crate::object::This;
+            let (address, resource_desc) = crate::resource::texture_memory(resource)
+                .map_or((0, None), |(memory, desc)| (memory as u64, Some(desc)));
+            ("object", resource_desc, desc.as_ref().map_or(0, |d| crate::resource::first_mip(d)), address)
         }
-        _ => ("unknown", None, 0),
+        _ => ("unknown", None, 0, 0),
     };
+    let gpu_source = view.as_ref().filter(|_| view_address == at).and_then(known_gpu_source);
     let [width, height, format, mips] = resource_desc.map_or([0; 4], |d| d.shape());
     tracing::warn!(
         slot, descriptor = format_args!("{:#x}", handle.unwrap_or(0)), view_kind,
+        view_address = format_args!("{view_address:#x}"), ?gpu_source,
         address = format_args!("{at:#x}"), bytes = len, format, width, height, mips, first_mip,
         blocks_shown_elsewhere, mapped_view = crate::watch::readable_view(start),
         any_guard = crate::watch::guards_any(start, len as usize),
