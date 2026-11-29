@@ -305,23 +305,27 @@ fn closed_list() -> Option<crate::host::HostList> {
 }
 
 #[cfg(windows)]
-pub(crate) fn fill_trace_submit(queue: usize, lists: &[This]) {
+pub(crate) fn fill_trace_submit() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let title_submit = NEXT.fetch_add(1, Ordering::Relaxed) + 1;
-    for &this in lists {
-        if this.is_null() {
-            continue;
-        }
-        // SAFETY: the title passed its lists to ExecuteCommandLists.
-        let list = unsafe { &*this.cast::<List>() };
-        let id = crate::host::fill_trace::ListId { queue, list: this as usize, title_submit };
-        for part in &list.earlier {
-            part.host.fill_trace_list(id);
-        }
-        if let Some(host) = &list.host {
-            host.fill_trace_list(id);
-        }
+    NEXT.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Stamp a title list or its fully translated backing list before detaching it.
+#[cfg(windows)]
+pub(crate) fn fill_trace_stamp(this: This, queue: usize, title_list: usize, title_submit: u64) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: callers have a title-submitted list or a ready, owned backing list.
+    let list = unsafe { &*this.cast::<List>() };
+    let mut id = crate::host::fill_trace::ListId { queue, list: title_list, title_submit, piece: 0 };
+    for part in &list.earlier {
+        part.host.fill_trace_list(id);
+        id.piece += 1;
+    }
+    if let Some(host) = &list.host {
+        host.fill_trace_list(id);
     }
 }
 

@@ -576,11 +576,21 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
-        if crate::host::fill_trace::on() {
-            crate::list::fill_trace_submit(this as usize, lists);
+        let behind = behind::on() && !this.is_null();
+        let title_submit = if crate::host::fill_trace::on() {
+            crate::list::fill_trace_submit()
+        } else {
+            0
+        };
+        let _execute = (title_submit != 0)
+            .then(|| crate::host::fill_trace::Execute::enter(this as usize, title_submit));
+        if title_submit != 0 && !(behind && crate::list::thin::on()) {
+            for &list in lists {
+                crate::list::fill_trace_stamp(list, this as usize, list as usize, title_submit);
+            }
         }
-        if behind::on() && !this.is_null() {
-            behind::submit(this, lists);
+        if behind {
+            behind::submit(this, lists, title_submit);
             return;
         }
         if cuts() && !this.is_null() {
@@ -734,6 +744,10 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _called = crate::timeline::span("the title's queue Signal");
     #[cfg(windows)]
+    if crate::host::fill_trace::on() {
+        crate::host::fill_trace::queue_fence("queue-signal", this as usize, fence as usize, value);
+    }
+    #[cfg(windows)]
     if behind::on() && !this.is_null() {
         behind::signal(this, fence, value);
         return S_OK;
@@ -764,6 +778,10 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's queue Wait");
+    #[cfg(windows)]
+    if crate::host::fill_trace::on() {
+        crate::host::fill_trace::queue_fence("queue-wait", this as usize, fence as usize, value);
+    }
     #[cfg(windows)]
     if !this.is_null() {
         let now = crate::fence::completed(fence);

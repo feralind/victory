@@ -430,7 +430,7 @@ pub(crate) fn with_back_now<R>(this: This, f: impl FnOnce(This) -> R) -> Option<
 
 /// The recordings of submitted lists, in order (one that was not begun is left
 /// out).
-pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
+pub(crate) fn submitted(lists: &[This], mut trace_lists: Option<&mut Vec<usize>>) -> Arc<[Arc<Recording>]> {
     lists
         .iter()
         .filter(|l| !l.is_null())
@@ -439,7 +439,11 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
             front.close();
             front.submitted = true;
-            front.recording.clone()
+            let recording = front.recording.clone()?;
+            if let Some(trace_lists) = trace_lists.as_deref_mut() {
+                trace_lists.push(l as usize);
+            }
+            Some(recording)
         })
         .collect()
 }

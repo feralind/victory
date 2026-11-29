@@ -469,7 +469,7 @@ enum Job {
     Run(usize, Vec<crate::list::Detached>, Vec<usize>),
     /// A submission whose lists are being translated ([`crate::list::thin`]):
     /// the parts of it are known when they are.
-    Lists(usize, Recordings, Option<std::sync::Arc<crate::list::thin::SubmitHeapRound>>),
+    Lists(usize, Recordings, Option<std::sync::Arc<crate::list::thin::SubmitHeapRound>>, u64, Vec<usize>),
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
     /// begin in the order, and the signals given behind them.
     Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>),
@@ -501,7 +501,7 @@ impl Work for Job {
         match self {
             &Job::Wait(fence, value) => Some(Ask::Wait(fence, value)),
             Job::Value(wait) => Some(Ask::Value(*wait)),
-            Job::Lists(_, lists, _) => Some(Ask::Lists(lists.clone())),
+            Job::Lists(_, lists, ..) => Some(Ask::Lists(lists.clone())),
             _ => None,
         }
     }
@@ -511,10 +511,13 @@ impl Work for Job {
     }
 
     fn unfold(self) -> Vec<Self> {
-        let Job::Lists(queue, recordings, _) = self else {
+        let Job::Lists(queue, recordings, _, title_submit, trace_lists) = self else {
             return vec![self];
         };
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
+        for (&back, title) in lists.iter().zip(trace_lists) {
+            crate::list::fill_trace_stamp(back, queue, title, title_submit);
+        }
         let jobs = jobs_of(queue as This, &lists);
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
@@ -539,7 +542,7 @@ impl Work for Job {
     }
 
     fn translated_mark(&self) -> u64 {
-        let Job::Lists(_, _, Some(round)) = self else {
+        let Job::Lists(_, _, Some(round), ..) = self else {
             return 0;
         };
         let mark = round.mark();
@@ -872,10 +875,11 @@ fn desc_ready_round() -> bool {
 }
 
 /// A submission of `lists` to queue `this`.
-pub(super) fn submit(this: This, lists: &[This]) {
+pub(super) fn submit(this: This, lists: &[This], title_submit: u64) {
     let queue = this as usize;
     if crate::list::thin::on() {
-        let recordings = crate::list::thin::submitted(lists);
+        let mut trace_lists = Vec::new();
+        let recordings = crate::list::thin::submitted(lists, (title_submit != 0).then_some(&mut trace_lists));
         if recordings.is_empty() {
             return;
         }
@@ -883,7 +887,7 @@ pub(super) fn submit(this: This, lists: &[This]) {
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);
         let round = desc_ready_round().then(|| crate::list::thin::SubmitHeapRound::ask_on_close(&recordings));
-        LANE.push(queue, [Job::Lists(queue, recordings, round)]);
+        LANE.push(queue, [Job::Lists(queue, recordings, round, title_submit, trace_lists)]);
         room(before + 1);
         return;
     }

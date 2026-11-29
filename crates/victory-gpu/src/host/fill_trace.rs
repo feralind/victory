@@ -13,7 +13,16 @@ use index::Coverage;
 
 pub(crate) const SIZE: usize = 544;
 const DETAIL_FRAMES: u64 = 300;
-const EVENTS_PER_FRAME: usize = 96;
+static FIRST_PRESENT: OnceLock<Instant> = OnceLock::new();
+
+fn discovery_ready() -> bool {
+    static AT: OnceLock<u64> = OnceLock::new();
+    let seconds = *AT.get_or_init(|| {
+        std::env::var("VICTORY_FILL_TRACE_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+    });
+    seconds == 0 || FIRST_PRESENT.get().is_some_and(|start| start.elapsed().as_secs() >= seconds)
+}
+const EVENTS_PER_FRAME: usize = 256;
 const HISTORY: usize = 16;
 const PROBES: usize = 8;
 pub(super) type Bytes = [u8; SIZE];
@@ -308,6 +317,7 @@ pub(crate) struct ListId {
     pub(crate) queue: usize,
     pub(crate) list: usize,
     pub(crate) title_submit: u64,
+    pub(crate) piece: usize,
 }
 
 #[derive(Clone)]
@@ -360,7 +370,7 @@ struct State {
     history: VecDeque<(u64, u64, ListId, Vec<Declaration>)>,
     probes: Vec<Probe>,
     staged: VecDeque<(Site, u64, u64, Result<Bytes, &'static str>)>,
-    waiting: VecDeque<(Site, u64, u64, Bytes)>,
+    waiting: VecDeque<(Site, u64, u64, Reference)>,
     publication: Option<Publication>,
     last_sample: Option<Bytes>,
     blocked: Option<(Site, u64, Producer)>,
@@ -473,6 +483,52 @@ fn log(budget: &mut Budget, args: std::fmt::Arguments<'_>) {
     if budget.detail(frame) {
         tracing::info!("FILLTRACE present={frame} {args}");
     }
+}
+
+pub(crate) struct Execute {
+    queue: usize,
+    submit: u64,
+}
+
+impl Execute {
+    pub(crate) fn enter(queue: usize, submit: u64) -> Self {
+        let this = Self { queue, submit };
+        this.edge("enter");
+        this
+    }
+
+    fn edge(&self, kind: &'static str) {
+        if SELECTED.load(Relaxed) == 0 {
+            return;
+        }
+        let mut state = state();
+        let Some(site) = state.sites.focused else { return };
+        let tid = std::thread::current().id();
+        let Self { queue, submit } = *self;
+        log(
+            &mut state.budget,
+            format_args!("execute site={site:?} kind={kind} queue={queue:#x} title_submit={submit} tid={tid:?}"),
+        );
+    }
+}
+
+impl Drop for Execute {
+    fn drop(&mut self) {
+        self.edge("return");
+    }
+}
+
+pub(crate) fn queue_fence(kind: &'static str, queue: usize, id: usize, value: u64) {
+    if SELECTED.load(Relaxed) == 0 {
+        return;
+    }
+    let mut state = state();
+    let Some(site) = state.sites.focused else { return };
+    let tid = std::thread::current().id();
+    log(
+        &mut state.budget,
+        format_args!("fence site={site:?} kind={kind} tid={tid:?} queue={queue:#x} fence={id:#x} value={value}"),
+    );
 }
 
 pub fn xmem_allocated(at: usize, len: usize, protect: u32, kind: u32, flags: u64) {
@@ -697,10 +753,11 @@ fn producer_lines(
         let frame = present();
         if state.budget.allow(frame, EVENTS_PER_FRAME / 2) {
             tracing::info!(
-                "FILLTRACE present={frame} producer site={site:?} flight={flight} host_fence={fence} queue={:#x} list={:#x} title_submit={} kind={} intersection={:#x}..{:#x} source={:#x} shader={}",
+                "FILLTRACE present={frame} producer site={site:?} flight={flight} host_fence={fence} queue={:#x} list={:#x} title_submit={} piece={} kind={} intersection={:#x}..{:#x} source={:#x} shader={}",
                 list.queue,
                 list.list,
                 list.title_submit,
+                list.piece,
                 d.kind,
                 d.start,
                 d.end,
@@ -794,6 +851,9 @@ pub(super) fn submitted(list: &HostList, flight: u64, fence: u64) {
 }
 
 pub(super) fn blocked(runs: &[&HostList], submit: u64) {
+    if !discovery_ready() {
+        return;
+    }
     let fills = card_steps::learned_fills(runs);
     if !fills.iter().any(|&(_, _, len)| len == SIZE) {
         return;
@@ -881,6 +941,23 @@ fn changed(before: &Bytes, after: &Bytes) -> u64 {
     before.iter().zip(after).filter(|(a, b)| a != b).count() as u64
 }
 
+fn byte_ranges(mut includes: impl FnMut(usize) -> bool) -> String {
+    use std::fmt::Write;
+    let mut ranges = String::new();
+    let mut start = None;
+    for byte in 0..=SIZE {
+        if byte < SIZE && includes(byte) {
+            start.get_or_insert(byte);
+        } else if let Some(first) = start.take() {
+            if !ranges.is_empty() {
+                ranges.push(',');
+            }
+            let _ = write!(ranges, "+0x{first:x}..+0x{byte:x}");
+        }
+    }
+    if ranges.is_empty() { "-".into() } else { ranges }
+}
+
 fn hex(bytes: &Bytes) -> String {
     use std::fmt::Write;
     let mut result = String::with_capacity(2 * SIZE);
@@ -933,13 +1010,14 @@ pub(super) fn before_ranges(ranges: impl IntoIterator<Item = (usize, usize)>) ->
 }
 
 fn gap(state: &mut State, site: Site, now: &Bytes) {
-    if let Some(last) = &state.last_sample {
-        let count = changed(last, now);
+    if let Some(last) = state.last_sample {
+        let count = changed(&last, now);
         state.counts.unattributed_bytes += count;
         if count != 0 {
             log(
                 &mut state.budget,
-                format_args!("delta site={site:?} kind=unattributed changed={count}"),
+                format_args!("delta site={site:?} kind=unattributed changed={count} offsets={}",
+                    byte_ranges(|byte| last[byte] != now[byte])),
             );
         }
     }
@@ -990,7 +1068,8 @@ fn record_change(sample: Change, kind: &'static str, flight: u64, context: usize
         let tid = std::thread::current().id();
         let fence = state.fence;
         tracing::info!(
-            "FILLTRACE present={frame} delta site={site:?} kind={kind} flight={flight} context={context:#x} tid={tid:?} last_fence={fence:?} covered={bytes_covered} changed={count} before={} after={}",
+            "FILLTRACE present={frame} delta site={site:?} kind={kind} flight={flight} context={context:#x} tid={tid:?} last_fence={fence:?} covered={bytes_covered} changed={count} included={} before={} after={}",
+            byte_ranges(|byte| included[byte]),
             hex(&before),
             hex(&after)
         );
@@ -1126,10 +1205,11 @@ pub(super) fn fill(dst: usize, src: usize, len: usize, list: ListId, step: usize
     let frame = present();
     if state.budget.detail(frame) {
         tracing::info!(
-            "FILLTRACE present={frame} fill site={site:?} submit={submit} queue={:#x} list={:#x} title_submit={} step={step} dst={dst:#x} bytes={}",
+            "FILLTRACE present={frame} fill site={site:?} submit={submit} queue={:#x} list={:#x} title_submit={} piece={} step={step} dst={dst:#x} bytes={}",
             list.queue,
             list.list,
             list.title_submit,
+            list.piece,
             hex(&bytes)
         );
     }
@@ -1140,8 +1220,9 @@ pub(super) fn fill(dst: usize, src: usize, len: usize, list: ListId, step: usize
         log(
             &mut state.budget,
             format_args!(
-                "eligibility source=cpu site={site:?} submit={submit} kind={} object={:#x} value={} different={diff}",
-                publication.kind, publication.fence, publication.value
+                "eligibility source=cpu site={site:?} submit={submit} kind={} object={:#x} value={} different={diff} offsets={}",
+                publication.kind, publication.fence, publication.value,
+                byte_ranges(|byte| bytes[byte] != publication.bytes[byte])
             ),
         );
     } else {
@@ -1165,13 +1246,14 @@ pub(super) fn fill(dst: usize, src: usize, len: usize, list: ListId, step: usize
         );
         return;
     };
+    let reference = Reference { submit, step, dst, bytes };
     if let Some((_, _, _, result)) = state
         .staged
         .iter()
         .find(|entry| entry.0 == site && entry.1 == flight && entry.2 == shadow)
         .copied()
     {
-        gpu_result(&mut state, site, flight, result, &bytes);
+        gpu_result(&mut state, site, flight, result, &reference);
     } else if state
         .probes
         .iter()
@@ -1181,7 +1263,7 @@ pub(super) fn fill(dst: usize, src: usize, len: usize, list: ListId, step: usize
             state.waiting.pop_front();
             state.counts.gpu_busy += 1;
         }
-        state.waiting.push_back((site, flight, shadow, bytes));
+        state.waiting.push_back((site, flight, shadow, reference));
     } else {
         state.counts.gpu_no_probe += 1;
     }
@@ -1196,22 +1278,31 @@ struct Probe {
     source: Arc<crate::shadow::Shadow>,
 }
 
+struct Reference {
+    submit: u64,
+    step: usize,
+    dst: usize,
+    bytes: Bytes,
+}
+
 fn gpu_result(
     state: &mut State,
     site: Site,
     flight: u64,
     result: Result<Bytes, &'static str>,
-    reference: &Bytes,
+    reference: &Reference,
 ) {
+    let Reference { submit, step, dst, bytes: expected } = reference;
     match result {
         Ok(bytes) => {
-            let diff = changed(&bytes, reference);
+            let diff = changed(&bytes, expected);
             state.counts.gpu_compared += 1;
             state.counts.gpu_mismatch += u64::from(diff != 0);
             log(
                 &mut state.budget,
                 format_args!(
-                    "eligibility source=gpu site={site:?} flight={flight} different={diff}"
+                    "eligibility source=gpu site={site:?} flight={flight} submit={submit} step={step} dst={dst:#x} different={diff} offsets={}",
+                    byte_ranges(|byte| bytes[byte] != expected[byte])
                 ),
             );
         }
@@ -1220,7 +1311,7 @@ fn gpu_result(
             log(
                 &mut state.budget,
                 format_args!(
-                    "eligibility source=gpu site={site:?} flight={flight} fallback={reason}"
+                    "eligibility source=gpu site={site:?} flight={flight} submit={submit} step={step} dst={dst:#x} fallback={reason}"
                 ),
             );
         }
@@ -1385,6 +1476,7 @@ pub(super) fn stage_gpu(host: &Host, flight: u64, back: &[super::Declared], runs
 }
 
 pub(crate) fn tick() {
+    FIRST_PRESENT.get_or_init(Instant::now);
     let mut state = state();
     collect(&mut state);
     if state.budget.summary(Instant::now()) {
