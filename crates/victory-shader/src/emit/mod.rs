@@ -772,6 +772,28 @@ fn widen(
     }
 }
 
+/// Permit unassigned irradiance probes in the scene-light mixer when
+/// the title's ray-tracing structure builder is disabled.
+pub fn unzoned_light_probes_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_UNZONED_LIGHT_PROBES").is_some_and(|v| v == "1")
+            && std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
+    })
+}
+
+/// The Scene_Lights console shader seen in the diner (ab619d0b7b7684d2).
+/// Other permutations retain their original room test.
+pub fn uses_unzoned_light_probes(container: &[u8]) -> bool {
+    const HEADER: &[u8; 20] =
+        b"DXBC\x3f\xc9\x26\x99\x6a\x55\x90\xd3\x90\x95\xe0\x1a\x33\xeb\xfa\xa4";
+    const SIZE: u32 = 11552;
+    unzoned_light_probes_enabled()
+        && container.len() >= SIZE as usize
+        && container.starts_with(HEADER)
+        && container[24..28] == SIZE.to_le_bytes()
+}
+
 /// The translated program, and the wave size it requires of the host.
 fn emit_program(
     c: &Container,
@@ -844,7 +866,7 @@ fn emit_program(
         }
         _ => 0,
     };
-    let l = lower::lower(&lower::Parts {
+    let parts = lower::Parts {
         native,
         p,
         st,
@@ -854,7 +876,12 @@ fn emit_program(
         outputs,
         prims,
         mesh_stride,
-    })?;
+    };
+    let l = if uses_unzoned_light_probes(c.as_bytes()) {
+        lower::lower_with_unzoned_probes(&parts)
+    } else {
+        lower::lower(&parts)
+    }?;
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,

@@ -154,9 +154,32 @@ fn build() -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
+/// Cache key for the optional room fallback in the scene-light mixer.
+fn unzoned_probes_key(build: [u8; 32]) -> [u8; 32] {
+    *blake3::Hasher::new()
+        .update(&build)
+        .update(b"unzoned-light-probes-v1")
+        .finalize()
+        .as_bytes()
+}
+
+fn build_for(container: &[u8]) -> [u8; 32] {
+    let build = build();
+    if victory_shader::emit::uses_unzoned_light_probes(container) {
+        unzoned_probes_key(build)
+    } else {
+        build
+    }
+}
+
 /// What tells one set of translations from another ([`build`]).
 pub(crate) fn translation() -> [u8; 32] {
-    build()
+    let build = build();
+    if victory_shader::emit::unzoned_light_probes_enabled() {
+        unzoned_probes_key(build)
+    } else {
+        build
+    }
 }
 
 /// Puts the translation of `container` into the cache before any title asks
@@ -168,7 +191,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let misses = MISSES.load(Ordering::Relaxed);
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, true)?,
+        Some(cache) => cached(cache, &build_for(container), container, translate, true)?,
         None => translate(container)?,
     };
     // (Counts other threads' misses too: the caller only adds them up.)
@@ -180,7 +203,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
+        Some(cache) => cached(cache, &build_for(container), container, translate, refresh_in_runs()),
         None => translate(container),
     }
 }

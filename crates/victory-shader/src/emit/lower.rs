@@ -97,6 +97,10 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_counted(parts, counted_in_threads(parts))
 }
 
+pub(super) fn lower_with_unzoned_probes(parts: &Parts) -> Result<Lowered, ShaderError> {
+    lower_program(parts, counted_in_threads(parts), true)
+}
+
 /// Whether the title dispatches the program by a count of threads whose last
 /// group may be partial: the structure builder's programs of one dimension.
 /// Their lanes past the count must not run (they count the lanes of a wave
@@ -118,9 +122,13 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
 /// bc3cd4b0, which does so for two of the programs by their digests).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
+    lower_program(parts, counted, false)
+}
+
+fn lower_program(parts: &Parts, counted: bool, unzoned_probes: bool) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad).run(counted) {
+        match Lower::new(parts, &bad, unzoned_probes).run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -270,6 +278,7 @@ struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
+    unzoned_probes: bool,
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
@@ -1957,7 +1966,7 @@ fn unsupported(offset: usize, what: Why) -> Stop {
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
+    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, unzoned_probes: bool) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -2209,6 +2218,7 @@ impl<'a> Lower<'a> {
             s,
             x,
             bad,
+            unzoned_probes,
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             floats: HashMap::new(),
@@ -11368,7 +11378,21 @@ impl<'a> Lower<'a> {
                     }
                     _ => return Err("an integer compare"),
                 };
-                self.s.m.cmp(c, p, a, b)
+                let result = self.s.m.cmp(c, p, a, b);
+                // In the scene-light mixer's per-corner loop this is
+                // v_cmp_eq_u32 s[8:9], v39, v8 (decoded room vs asker).
+                // Exterior cells decode to 0x1ffd. Wildcard tests use
+                // different instructions.
+                if self.unzoned_probes
+                    && inst.machine.offset == 0x1ad0
+                    && inst.machine.words.as_slice() == [0xd4c2_0008, 0x0002_1127]
+                {
+                    let zero = self.s.m.i32(0);
+                    let unzoned = self.s.m.cmp(c, pred::EQ, a, zero);
+                    self.s.m.bin(c, Bin::Or, result, unzoned)
+                } else {
+                    result
+                }
             }
             _ => return Err(inst.name()),
         };
