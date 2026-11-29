@@ -3537,6 +3537,7 @@ fn blamed(why: usize, us: u64) {
 fn log_blame(frames: f64) {
     let all = BLAME.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     let wide = WIDE_WRITES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    copyback::writers(wide.iter().map(|(&(from, to, _), (n, name))| ((from, to), name.as_str(), *n)));
     let mut all: Vec<_> = all.into_iter().collect();
     all.sort_unstable_by_key(|(_, (_, us, _))| std::cmp::Reverse(*us));
     for ((kind, why, len, from, size), (n, us, at)) in all.into_iter().take(5) {
@@ -4425,6 +4426,8 @@ pub(crate) mod spans;
 mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
+#[cfg(feature = "diagnostics")]
+mod copyback;
 pub(crate) mod upcheck;
 #[cfg(feature = "diagnostics")]
 mod stamps;
@@ -5670,6 +5673,8 @@ impl Host {
             Err(e) => fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e}, VICTORY_RELAY=1)")),
         };
         let us = waiting.elapsed().as_micros() as u64;
+        #[cfg(feature = "diagnostics")]
+        copyback::fetched(check.as_ref().map_or(&pieces, |c| &c.copies));
         RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
         crate::live_diag::add(crate::live_diag::Cost::RelayFetch, us * 1_000);
         {
@@ -10559,15 +10564,21 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    if crate::safecopy::on() {
+    let copied = if crate::safecopy::on() {
         // SAFETY: the destination is mapped writable memory of `len` bytes;
         // a source page that is not there fails the copy.
-        return unsafe { crate::safecopy::copy(dst, src, len) };
+        unsafe { crate::safecopy::copy(dst, src, len) }
+    } else {
+        let mut done = 0;
+        // SAFETY: the destination is mapped writable memory of `len` bytes; the
+        // kernel checks the source.
+        unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) != 0 }
+    };
+    #[cfg(feature = "diagnostics")]
+    if copied {
+        copyback::read(src as usize, len);
     }
-    let mut done = 0;
-    // SAFETY: the destination is mapped writable memory of `len` bytes; the
-    // kernel checks the source.
-    unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) != 0 }
+    copied
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]
@@ -11207,6 +11218,7 @@ impl Meter {
                         put[3]
                     );
                     traffic::line(copy_stats_frames);
+                    copyback::log(copy_stats_frames);
                     crate::copystat::log(copy_stats_frames);
                     for (why, n) in drops.iter().take(40) {
                         tracing::info!(
