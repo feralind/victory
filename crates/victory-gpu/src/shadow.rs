@@ -100,6 +100,10 @@ pub(crate) struct Shadow {
     changes_only: std::sync::atomic::AtomicBool,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// With [`Shadow::track_own_writes`], per 64 KiB block of the copy:
+    /// [`OWN_DIRTY`] if we wrote it since it was last taken, [`OWN_TAKEN`]
+    /// once taken whole.
+    own: std::sync::OnceLock<Box<[AtomicU8]>>,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -1409,6 +1413,10 @@ fn give_back(v: Vec<u8>) {
 const NOT_WATCHED: u8 = 2;
 /// Watched, not by the kernel but by the guards, when last asked about.
 const GUARDED: u8 = 3;
+
+/// [`Shadow::own`]: a block we wrote since it was last taken; taken whole once.
+const OWN_DIRTY: u8 = 1;
+const OWN_TAKEN: u8 = 2;
 
 // Fixed-size equality compiles to two SIMD comparisons on Windows x64.
 // Only the first or last unequal chunk needs a byte-wise search.
@@ -3092,6 +3100,45 @@ mod landing_tests {
 }
 
 #[cfg(test)]
+mod own_tests {
+    use super::{PAGE, Shadow};
+
+    /// A copy only we write takes the blocks we noted, the dwords that
+    /// changed, and asks the write watch nothing.
+    #[test]
+    fn a_copy_we_write_takes_the_blocks_we_noted() {
+        let mut title = vec![0u8; 3 * PAGE];
+        let mut side = vec![0u8; 3 * PAGE];
+        let at = title.as_mut_ptr() as usize;
+        let copy = Shadow::unbacked(at as u64, side.as_mut_ptr(), title.len() as u64, true);
+        copy.keep_stores();
+        copy.track_own_writes();
+        assert!(!copy.asked_ahead());
+        // Every block starts written.
+        assert_eq!(copy.update(at, 3 * PAGE), 3 * PAGE);
+        copy.take_dirty();
+        // Not noted: left.
+        title[5] = 1;
+        assert_eq!(copy.update(at, 3 * PAGE), 0);
+        assert_eq!(side[5], 0);
+        // Noted: its block, and of it the dword that changed.
+        title[PAGE + 8] = 2;
+        copy.own_wrote(at + PAGE + 8, 1);
+        assert_eq!(copy.update(at, 3 * PAGE), PAGE);
+        assert_eq!(side[PAGE + 8], 2);
+        assert_eq!(copy.take_dirty(), [(PAGE + 8, PAGE + 12)]);
+        // Taken in part: still noted for the rest.
+        title[2 * PAGE + 4] = 3;
+        copy.own_wrote(at + 2 * PAGE, 8);
+        assert_eq!(copy.update(at + 2 * PAGE, 4), 4);
+        assert_eq!(side[2 * PAGE + 4], 0);
+        assert_eq!(copy.update(at, 3 * PAGE), PAGE);
+        assert_eq!(side[2 * PAGE + 4], 3);
+        drop(title);
+    }
+}
+
+#[cfg(test)]
 mod parts_tests {
     use super::{PAGE, by_parts};
 
@@ -3421,7 +3468,7 @@ impl Shadow {
     /// kernel would refuse (and with it the ranges asked about together).
     pub(crate) fn asked_ahead(&self) -> bool {
         let watched = self.watched.load(Ordering::Relaxed);
-        watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
+        watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light()) && self.own.get().is_none()
     }
 
     /// The copy's own number (see the field).
@@ -3505,6 +3552,7 @@ impl Shadow {
             window: false,
             changes_only: Default::default(),
             mapped: false,
+            own: Default::default(),
             place: None,
         }
     }
@@ -4400,6 +4448,9 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
+        if let Some(own) = self.own.get() {
+            return self.take_own(own, from, to);
+        }
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
                 // (A range whose blocks rest after a write has no guard now.)
@@ -4775,6 +4826,50 @@ impl Shadow {
         } else {
             self.take(from, from + len, true);
         }
+    }
+
+    /// Only we write the memory behind this copy (an arena or the directory
+    /// of `crate::memory`), and say where ([`Shadow::own_wrote`]): its
+    /// refreshes take those blocks and ask the write watch nothing. Every
+    /// block starts written. Before the copy is shared.
+    pub(crate) fn track_own_writes(&self) {
+        let blocks = (self.len as usize).div_ceil(PAGE);
+        let _ = self.own.set((0..blocks).map(|_| AtomicU8::new(OWN_DIRTY)).collect());
+    }
+
+    /// With [`Shadow::track_own_writes`]: we wrote `[address, address + len)`
+    /// of the memory behind the copy (after the bytes are in).
+    pub(crate) fn own_wrote(&self, address: usize, len: usize) {
+        let Some(own) = self.own.get() else { return };
+        let (from, to) = self.inside(address, len);
+        if from < to {
+            for block in &own[from / PAGE..=(to - 1) / PAGE] {
+                block.fetch_or(OWN_DIRTY, Ordering::Release);
+            }
+        }
+    }
+
+    /// [`Shadow::update_free`] of a copy of [`Shadow::track_own_writes`]: the
+    /// blocks of `[from, to)` written since they were last taken.
+    fn take_own(&self, own: &[AtomicU8], from: usize, to: usize) -> usize {
+        let start = self.start as usize;
+        let end = start + self.len as usize;
+        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut bytes = 0;
+        for block in (from - start) / PAGE..=(to - 1 - start) / PAGE {
+            let (lo, hi) = (start + block * PAGE, (start + (block + 1) * PAGE).min(end));
+            let (a, b) = (lo.max(from), hi.min(to));
+            let whole = (a, b) == (lo, hi);
+            // Cleared before the bytes are read: a write after it is noted again.
+            let was = if whole { own[block].fetch_and(!OWN_DIRTY, Ordering::AcqRel) } else { own[block].load(Ordering::Acquire) };
+            if was & OWN_DIRTY != 0 {
+                bytes += self.take(a, b, was & OWN_TAKEN != 0);
+                if whole {
+                    own[block].fetch_or(OWN_TAKEN, Ordering::Relaxed);
+                }
+            }
+        }
+        bytes
     }
 
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.

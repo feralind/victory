@@ -238,6 +238,22 @@ fn stage_landed_bvh() -> bool {
     })
 }
 
+/// The arenas and the directory note which 64 KiB blocks we write, and their
+/// refreshes take only those without asking the write watch
+/// (`VICTORY_BVH_OWN_DIRTY=1`; off: asked as title memory is). Only this
+/// module writes that memory. With ray tracing on, the 25 arenas were asked
+/// 4x a frame at ~0.25 ms each and held 0-7 written blocks (run rt1-diner).
+fn own_dirty() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_BVH_OWN_DIRTY");
+        if on {
+            tracing::info!("by-address arenas and directory refresh the blocks we wrote, unasked (VICTORY_BVH_OWN_DIRTY=1)");
+        }
+        on
+    })
+}
+
 /// What a draw binds.
 pub(crate) struct Ready {
     pub(crate) directory: u64,
@@ -253,6 +269,9 @@ impl Memory {
         // Zeroed, and watched for writes as the title's memory is.
         let entries = crate::upload::reserve(bytes as usize)?;
         let directory = crate::shadow::by_address(entries as u64, bytes)?;
+        if own_dirty() {
+            directory.track_own_writes();
+        }
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
         let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
         crate::host::name(&faults, || "title memory by address: faults".into());
@@ -374,6 +393,7 @@ impl Memory {
                     // SAFETY: an entry of the directory.
                     if unsafe { entry.read() } == 0 {
                         close(entry, n, at - first);
+                        self.wrote_entry(entry);
                     }
                     at += PAGE;
                 }
@@ -381,6 +401,7 @@ impl Memory {
             // SAFETY: as above.
             if unsafe { self.entry(page).read() } == 0 {
                 close(self.entry(page), n, start - shadow.span().0);
+                self.wrote_entry(self.entry(page));
             }
             return true;
         }
@@ -392,6 +413,7 @@ impl Memory {
             {
                 self.windows += 1;
                 fill(self.entry(page), n, 0);
+                self.wrote_entry(self.entry(page));
                 return true;
             }
             return false;
@@ -420,7 +442,12 @@ impl Memory {
         let Some(at) = crate::upload::reserve(ARENA as usize) else {
             return false;
         };
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| {
+            if own_dirty() {
+                s.track_own_writes();
+            }
+            self.number(s)
+        }) else {
             return false;
         };
         self.arenas.push((n, at));
@@ -434,6 +461,13 @@ impl Memory {
         self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
         self.order.push(page);
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+        self.wrote_entry(self.entry(page));
+    }
+
+    /// The directory's `entry` was written ([`own_dirty`]: its block goes up
+    /// at the next refresh). Every store to an entry is followed by this.
+    fn wrote_entry(&self, entry: *mut u32) {
+        self.directory.1.own_wrote(entry as usize, 8);
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
@@ -449,6 +483,7 @@ impl Memory {
                 let entry = self.entry(page);
                 // SAFETY: an entry of the directory, under the mutex.
                 unsafe { entry.write_volatile(0) };
+                self.wrote_entry(entry);
                 if stage {
                     self.stage_entry(entry);
                 }
@@ -514,6 +549,7 @@ impl Memory {
         for page in first.div_ceil(PAGE)..(first + len) / PAGE {
             if self.copy_of(page) == Some(n) {
                 fill(self.entry(page), n, page * PAGE - first);
+                self.wrote_entry(self.entry(page));
             }
         }
     }
@@ -567,7 +603,11 @@ impl Memory {
                 crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
                 // SAFETY: a page of an arena of ours, under the mutex.
                 let ours = unsafe { std::slice::from_raw_parts_mut((held.at + piece) as *mut u8, PIECE) };
-                self.stats.changed += merge(&title, ours, never) as u64 * 4;
+                let changed = merge(&title, ours, never);
+                self.stats.changed += changed as u64 * 4;
+                if changed > 0 {
+                    shadow.own_wrote(held.at + piece, PIECE);
+                }
             }
             if never {
                 shadow.resend(base, base + PAGE as usize);
@@ -689,6 +729,7 @@ impl Memory {
             if *ours != title[..n] {
                 ours.copy_from_slice(&title[..n]);
                 crate::watch::wrote(held.at + at, n);
+                shadow.own_wrote(held.at + at, n);
             }
             at += n;
         }
