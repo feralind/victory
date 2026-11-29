@@ -34,6 +34,12 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_TRACE").is_some_and(|value| value == "1"))
 }
 
+/// Add position and pre/post-wait samples to the ordinary compare-only trace.
+pub(super) fn order_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_TRACE_ORDER").is_some_and(|value| value == "1"))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Site {
     pub(super) start: usize,
@@ -284,11 +290,13 @@ impl Budget {
         self.allow(frame, EVENTS_PER_FRAME)
     }
 
+    fn in_window(&self, frame: u64) -> bool {
+        self.first
+            .is_some_and(|first| frame.saturating_sub(first) < DETAIL_FRAMES)
+    }
+
     fn allow(&mut self, frame: u64, limit: usize) -> bool {
-        if self
-            .first
-            .is_none_or(|first| frame.saturating_sub(first) >= DETAIL_FRAMES)
-        {
+        if !self.in_window(frame) {
             return false;
         }
         if self.frame != frame {
@@ -328,6 +336,25 @@ pub(super) struct Declaration {
     kind: &'static str,
     source: usize,
     shader: Arc<str>,
+    pub(super) position: Option<Position>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Position {
+    Fill { step: usize, dst: usize },
+    Copy { step: usize, upload_source: bool },
+}
+
+impl std::fmt::Display for Position {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fill { step, dst } => write!(f, " step={step} fill_dst={dst:#x}"),
+            Self::Copy { step, upload_source } => {
+                let input = if *upload_source { "upload" } else { "shadow" };
+                write!(f, " step={step} copy_input={input}")
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -735,6 +762,7 @@ pub(super) fn declarations(
                 kind,
                 source,
                 shader: shader.clone(),
+                position: None,
             })
         })
         .collect()
@@ -752,8 +780,9 @@ fn producer_lines(
         state.counts.producer_unknown += u64::from(d.kind == "gpu-write-unknown");
         let frame = present();
         if state.budget.allow(frame, EVENTS_PER_FRAME / 2) {
+            let position = d.position.map(|position| position.to_string()).unwrap_or_default();
             tracing::info!(
-                "FILLTRACE present={frame} producer site={site:?} flight={flight} host_fence={fence} queue={:#x} list={:#x} title_submit={} piece={} kind={} intersection={:#x}..{:#x} source={:#x} shader={}",
+                "FILLTRACE present={frame} producer site={site:?} flight={flight} host_fence={fence} queue={:#x} list={:#x} title_submit={} piece={} kind={} intersection={:#x}..{:#x} source={:#x} shader={}{position}",
                 list.queue,
                 list.list,
                 list.title_submit,
@@ -816,6 +845,7 @@ pub(super) fn submitted(list: &HostList, flight: u64, fence: u64) {
                         kind: "explicit-texture-back",
                         source: back.as_raw() as usize,
                         shader: "none".into(),
+                        position: None,
                     });
                 }
             }
@@ -902,6 +932,52 @@ pub(super) fn blocked(runs: &[&HostList], submit: u64) {
     }
 }
 
+/// Samples the same registered source around the ordinary wait. These
+/// samples are independent of the fill and relay delta accounting.
+pub(super) struct WaitSnapshot {
+    site: Site,
+    submit: u64,
+    flight: u64,
+    before: Option<Bytes>,
+}
+
+impl WaitSnapshot {
+    pub(super) fn capture(submit: u64) -> Option<Self> {
+        let state = state();
+        let (site, id, producer) = state.blocked?;
+        if id != submit || state.sites.focused != Some(site) || !state.budget.in_window(present()) {
+            return None;
+        }
+        drop(state);
+        Some(Self { site, submit, flight: producer.flight, before: site.sample() })
+    }
+
+    pub(super) fn finish(self) {
+        let Self { site, submit, flight, before } = self;
+        let after = site.sample();
+        let mut state = state();
+        if state.sites.focused != Some(site) {
+            return;
+        }
+        match (before, after) {
+            (Some(before), Some(after)) => log(
+                &mut state.budget,
+                format_args!(
+                    "wait-bytes site={site:?} submit={submit} flight={flight} changed={} offsets={} before={} after={}",
+                    changed(&before, &after), difference_offsets(&before, &after), hex(&before), hex(&after)
+                ),
+            ),
+            (before, after) => log(
+                &mut state.budget,
+                format_args!(
+                    "wait-bytes site={site:?} submit={submit} flight={flight} unavailable_before={} unavailable_after={}",
+                    before.is_none(), after.is_none()
+                ),
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Producer {
     flight: u64,
@@ -956,6 +1032,10 @@ fn byte_ranges(mut includes: impl FnMut(usize) -> bool) -> String {
         }
     }
     if ranges.is_empty() { "-".into() } else { ranges }
+}
+
+fn difference_offsets(before: &Bytes, after: &Bytes) -> String {
+    byte_ranges(|byte| before[byte] != after[byte])
 }
 
 fn hex(bytes: &Bytes) -> String {
@@ -1711,6 +1791,25 @@ mod fill_trace_tests {
         let reused = sites.unique_stage_buffer(4096, SIZE).unwrap();
         assert!(!sites.learn_stage(reused, 12));
         assert!(sites.learn_stage(b, 12));
+    }
+
+    #[test]
+    fn wait_offsets_are_half_open_and_include_both_ends() {
+        let before = [0; SIZE];
+        let mut after = before;
+        after[..2].fill(1);
+        after[60] = 1;
+        after[SIZE - 1] = 1;
+        assert_eq!(changed(&before, &after), 4);
+        assert_eq!(difference_offsets(&before, &after), "+0x0..+0x2,+0x3c..+0x3d,+0x21f..+0x220");
+        assert_eq!(difference_offsets(&before, &before), "-");
+    }
+
+    #[test]
+    fn position_identifies_exact_fill_or_copy_input() {
+        assert_eq!(Position::Fill { step: 17, dst: 0x100 }.to_string(), " step=17 fill_dst=0x100");
+        assert_eq!(Position::Copy { step: 18, upload_source: true }.to_string(), " step=18 copy_input=upload");
+        assert_eq!(Position::Copy { step: 19, upload_source: false }.to_string(), " step=19 copy_input=shadow");
     }
 
     #[test]

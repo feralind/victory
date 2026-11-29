@@ -4459,9 +4459,6 @@ impl State {
                         };
                         let slot = (std::ptr::from_ref(heap) as usize, index);
                         list.defer_constants(to, address as *const u8, size as usize, slot);
-                        if size as usize == crate::host::fill_trace::SIZE && crate::host::fill_trace::on() {
-                            list.fill_trace_note(address as usize, size as usize, "bind-table-cbv", index as usize);
-                        }
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {

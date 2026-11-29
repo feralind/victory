@@ -292,19 +292,21 @@ impl HostList {
         unsafe { wait_for_all(host, &self.list) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
-        if super::fill_trace::on() {
-            self.fill_trace_note(dst, len, "ordered-copy", src);
-        }
         to.ordered_copy_writes(self, dst as u64, len as u64);
-        let mut deferred = self.deferred();
-        deferred.copies.push(Step::Placed(Placed {
-            dst,
-            src,
-            len,
-            shadow: to,
-            from: scratch.map(|s| s.2 as usize),
-        }));
-        deferred.title_written();
+        let from = scratch.map(|s| s.2 as usize);
+        let step = {
+            let mut deferred = self.deferred();
+            let step = deferred.copies.len();
+            deferred.copies.push(Step::Placed(Placed { dst, src, len, shadow: to, from }));
+            deferred.title_written();
+            step
+        };
+        if super::fill_trace::on() {
+            self.fill_trace_note_at(
+                dst, len, "ordered-copy", src,
+                Some(super::fill_trace::Position::Copy { step, upload_source: from.is_some() }),
+            );
+        }
         self.changed_something();
         true
     }

@@ -6614,6 +6614,9 @@ impl Host {
             if learned && ordinary_wait.is_some() && (fill_narrow::on() || crate::live_diag::on()) {
                 fill_plan = fill_narrow::Plan::capture(runs);
             }
+            let wait_snapshot = (learned && ordinary_wait == Some(WHY_READ) && fill_trace::on() && fill_trace::order_on())
+                .then(|| fill_trace::WaitSnapshot::capture(STARTED.load(Ordering::Relaxed) + 1))
+                .flatten();
             if ordinary_wait == Some(WHY_READ) && relay_exact() {
                 landed_before_heaps = true;
                 let narrow = fill_plan.as_mut().filter(|plan| !verifying_stage && plan.can_narrow());
@@ -6654,6 +6657,9 @@ impl Host {
             } else if let Some(why) = ordinary_wait {
                 landed_before_heaps = true;
                 self.settle(&mut submitted, why);
+            }
+            if let Some(snapshot) = wait_snapshot {
+                snapshot.finish();
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -8437,7 +8443,16 @@ impl HostList {
     }
 
     pub(crate) fn fill_trace_note(&self, address: usize, len: usize, kind: &'static str, source: usize) {
-        let declarations = fill_trace::declarations(address, len, kind, source, fill_trace::pipeline());
+        self.fill_trace_note_at(address, len, kind, source, None);
+    }
+
+    fn fill_trace_note_at(&self, address: usize, len: usize, kind: &'static str, source: usize, position: Option<fill_trace::Position>) {
+        let mut declarations = fill_trace::declarations(address, len, kind, source, fill_trace::pipeline());
+        if let Some(position) = position.filter(|_| fill_trace::order_on()) {
+            for declaration in &mut declarations {
+                declaration.position = Some(position);
+            }
+        }
         if !declarations.is_empty() {
             self.deferred().trace_declarations.extend(declarations);
         }
@@ -8499,9 +8514,18 @@ impl HostList {
     /// As [`HostList::defer_fill`], for upload memory that only `slot` (a
     /// title heap's address, and the slot) shows.
     pub(crate) fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32)) {
-        self.deferred()
-            .copies
-            .push(Step::Fill(dst as usize, src as usize, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
+        let step = {
+            let mut deferred = self.deferred();
+            let step = deferred.copies.len();
+            deferred.copies.push(Step::Fill(dst as usize, src as usize, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
+            step
+        };
+        if len == fill_trace::SIZE && fill_trace::on() {
+            self.fill_trace_note_at(
+                src as usize, len, "bind-table-cbv", slot.1 as usize,
+                Some(fill_trace::Position::Fill { step, dst: dst as usize }),
+            );
+        }
     }
 
     /// As [`HostList::defer_fill`], for the beginning of a buffer
