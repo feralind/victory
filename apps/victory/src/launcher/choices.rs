@@ -91,7 +91,6 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_TITLE_PRIORITIES", r"normal"),
     ("VICTORY_REFLECT_GLASS", r"off"),
     ("VICTORY_KBM", r"1"),
-    ("VICTORY_THIN_BAKE", r"2"),
     ("VICTORY_RENDER_XOR", r"1"),
     ("VICTORY_UNORDERED_NOW_KB", r"1024"),
     ("VICTORY_UP_SHORE", r"1"),

@@ -165,7 +165,7 @@ VICTORY_REFLECT_GLASS=off
 VICTORY_KBM=1
 
 # Upstream picture fixes (ported, frame-checked 2026-11-30). Delete a line to turn that fix off.
-VICTORY_THIN_BAKE=2
+# VICTORY_THIN_BAKE=2   (off 2026-11-30: green faces on the boat; NoBake played fine)
 VICTORY_RENDER_XOR=1
 VICTORY_UNORDERED_NOW_KB=1024
 VICTORY_UP_SHORE=1
