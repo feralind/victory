@@ -56,6 +56,9 @@ pub(crate) fn wanted(resource: This) -> bool {
     let kinds = kinds();
     !kinds.is_empty()
         && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k))
+        && (!render_xor() || crate::resource::title_texture(resource).is_some_and(|(layout, at, _, format)| {
+            readback_layout(layout, at, format).addressable()
+        }))
 }
 
 /// An outstanding write to a specific allocation. Mapping and resource
@@ -105,6 +108,32 @@ pub(crate) fn remapped(at: usize, len: usize) {
     invalidate(|ticket| at < ticket.end && ticket.at < end);
 }
 
+/// Opt in to the upstream ocean height map fix without enabling XOR for
+/// other kinds. The original broader experiment can still be set separately.
+fn render_xor() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RENDER_XOR").is_some_and(|v| v == "1"))
+}
+
+fn readback_layout(layout: Layout, at: usize, format: u32) -> Layout {
+    use crate::console::{self, Console};
+
+    const R32_FLOAT: u32 = 41;
+    static LEGACY: OnceLock<bool> = OnceLock::new();
+    let ocean = render_xor()
+        && format == R32_FLOAT
+        && (layout.desc.width, layout.desc.height, layout.desc.depth, layout.desc.mips)
+            == (256, 256, 1, 1) && layout.desc.samples == 1 && at.is_multiple_of(65536);
+    if layout.desc.swizzle == Swizzle::SW_64KB_R_X
+        && (ocean || *LEGACY.get_or_init(|| {
+            std::env::var_os("VICTORY_TEXTURE_BACK_RENDER_XOR").is_some_and(|v| v == "1")
+        }))
+    {
+        return layout.with_render_xor(console::current() == Console::SeriesS, at as u64);
+    }
+    layout
+}
+
 pub(crate) struct Target {
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     layout: Layout,
@@ -114,17 +143,14 @@ pub(crate) struct Target {
 
 impl Target {
     pub(crate) fn new(resource: This) -> Option<Self> {
-        static RENDER_XOR: OnceLock<bool> = OnceLock::new();
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
         let _mapping = crate::watch::title_memory_reading();
-        let (mut layout, at, size, title_format) = crate::resource::title_texture(resource)?;
+        let (layout, at, size, title_format) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
-        if layout.desc.swizzle == Swizzle::SW_64KB_R_X
-            && *RENDER_XOR.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_BACK_RENDER_XOR").is_some_and(|v| v == "1"))
-        {
-            use crate::console::{self, Console};
-            layout = layout.with_render_xor(console::current() == Console::SeriesS, at as u64);
+        let layout = readback_layout(layout, at, title_format);
+        if render_xor() && !layout.addressable() {
+            return None;
         }
         let ticket = track(resource as usize, at, end);
         Some(Self { copy, layout, title_format, ticket })
