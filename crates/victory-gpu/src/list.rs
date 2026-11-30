@@ -1001,6 +1001,10 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             // Depth textures shaders also write: what they wrote, first.
             list.twin_use(dst, false, true);
             list.twin_use(src, false, false);
+            if !same {
+                crate::texture::before_card_copy(dst, to);
+                crate::texture::card_copies(list, dst, to, crate::texture::EVERY_SUB, crate::texture::EVERY_SUB);
+            }
             // A destination made level by level gets its levels' memory
             // ahead of this list (`crate::tiles`).
             crate::texture::card_writes(list, dst, to, None);
@@ -1187,13 +1191,23 @@ extern "system" fn copy_texture_region(
             Ok("title") => 1,
             _ => 2,
         });
+        if !same {
+            crate::texture::before_card_copy(dst.resource, to);
+        }
+        let mut zeroed = false;
+        let protect = crate::texture::protect_card_copies();
         if over != 0 && crate::texture::title_written(to) && !crate::texture::host_wrote(dst.resource as usize) {
             // One a list uploaded, or a draw sampled, holds the title's.
-            if over == 2 && !list.used(dst.resource as usize) && !crate::texture::is_staged(dst.resource) {
+            let keep = if protect {
+                crate::texture::keeps_title(list, dst.resource)
+            } else {
+                list.used(dst.resource as usize) || crate::texture::is_staged(dst.resource)
+            };
+            if over == 2 && !keep {
                 if let Some(host) = crate::host::host() {
                     ensure_state(list, dst.resource, COPY_DEST);
                     let _ = list.first_use(dst.resource as usize);
-                    crate::texture::zeros(list, host, to);
+                    zeroed = crate::texture::zeros(list, host, to);
                 }
             } else {
                 crate::texture::upload(list, dst.resource, to);
@@ -1202,6 +1216,15 @@ extern "system" fn copy_texture_region(
             if list.used(dst.resource as usize) {
                 ensure_state(list, dst.resource, COPY_SOURCE);
             }
+        } else if protect
+            && !same
+            && over != 0
+            && crate::texture::title_written(to)
+            && crate::texture::waits_for_card_fill(list, dst.resource)
+            && (over == 1 || crate::texture::keeps_title(list, dst.resource))
+            && crate::texture::upload_under(list, dst.resource)
+        {
+            ensure_state(list, dst.resource, COPY_SOURCE);
         }
         // A destination made level by level gets the level's memory ahead
         // of this list (`crate::tiles`): the title's bake copies each level
@@ -1209,6 +1232,12 @@ extern "system" fn copy_texture_region(
         // a copy into a level without memory is dropped.
         crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
         crate::texture::host_written(dst.resource);
+        if zeroed {
+            crate::texture::card_copies(list, dst.resource, to, crate::texture::EVERY_SUB, crate::texture::EVERY_SUB);
+        } else if !same {
+            let sub = crate::texture::sub_bit(dst.footprint.offset as u32);
+            crate::texture::card_copies(list, dst.resource, to, sub, 0);
+        }
         if same {
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
@@ -1365,6 +1394,7 @@ extern "system" fn resolve(
         // Depth textures shaders also write: what they wrote, first.
         list.twin_use(dst, false, true);
         list.twin_use(src, false, false);
+        crate::texture::before_card_copy(dst, to);
         // As for a copy (`crate::tiles`).
         crate::texture::card_writes(list, dst, to, Some(dst_sub));
         ensure_state(list, dst, RESOLVE_DEST);
@@ -1375,6 +1405,9 @@ extern "system" fn resolve(
         // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
+            let sub = crate::texture::sub_bit(dst_sub);
+            let whole = dst_sub < 63 && a.Width <= b.Width && a.Height <= b.Height;
+            crate::texture::card_copies(list, dst, to, sub, if whole { sub } else { 0 });
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list

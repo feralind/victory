@@ -323,6 +323,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         ahead::listed(&copy);
         copy.holds.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
+    if protect_card_copies() {
+        let _ = list.first_use(KEEP_TITLE | placed as usize);
+        before_card_copy(placed, to);
+        let copied = through.parts.len();
+        let subs = if copied >= 64 { EVERY_SUB } else { (1 << copied) - 1 };
+        card_copies(list, placed, to, subs, subs);
+    }
     card_writes(list, placed, to, None);
     crate::list::ensure_state(list, placed, COPY_DEST);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
@@ -600,6 +607,59 @@ pub(crate) fn let_go_idle() {
 /// the host, not in title memory, which stays as it was.
 static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
 
+/// Keep indexed title uploads from replacing what an earlier GPU copy wrote.
+pub(crate) fn protect_card_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UP_TEXTURE_CARD_COPIES").is_some_and(|v| v == "1"))
+}
+
+pub(crate) const EVERY_SUB: u64 = u64::MAX;
+
+pub(crate) fn sub_bit(sub: u32) -> u64 {
+    1 << sub.min(63)
+}
+
+/// Join a pending upload on the separate copy queue before recording the write.
+pub(crate) fn before_card_copy(resource: This, to: &ID3D12Resource) {
+    if protect_card_copies()
+        && let Some(copy) = crate::resource::made_copy(resource).filter(|copy| &copy.texture == to && copy.flags() & 7 == 0)
+    {
+        ahead::listed(&copy);
+    }
+}
+
+/// Track the subresources a list writes, for uploads submitted after it.
+pub(crate) fn card_copies(list: &HostList, resource: This, to: &ID3D12Resource, subs: u64, whole: u64) {
+    if protect_card_copies()
+        && let Some(copy) = crate::resource::made_copy(resource).filter(|copy| &copy.texture == to && copy.flags() & 7 == 0)
+    {
+        list.card_copies(copy, subs, whole);
+    }
+}
+
+/// A table read or a copy needs the title bytes below a card copy.
+const KEEP_TITLE: usize = 1 << 61;
+
+pub(crate) fn keeps_title(list: &HostList, resource: This) -> bool {
+    list.used(KEEP_TITLE | resource as usize)
+        || STAGING.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            .and_then(|map| map.get(&(resource as usize)))
+            .is_some_and(|staging| !staging.once.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+pub(crate) fn waits_for_card_fill(list: &HostList, resource: This) -> bool {
+    crate::resource::made_copy(resource).is_some_and(|copy| {
+        copy.flags() & 7 == 0
+            && copy.card_filled.load(std::sync::atomic::Ordering::Relaxed) == 0
+            && !list.fills_card_copy(&copy)
+    })
+}
+
+pub(crate) fn upload_under(list: &HostList, resource: This) -> bool {
+    upload_levels(list, resource, 0, true);
+    list.used(resource as usize)
+}
+
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
     let new = {
@@ -821,6 +881,10 @@ pub(crate) fn unsent(list: &HostList, resource: This, first: u32, baking: bool) 
 /// texture the title placed there may be no memory of the larger ones, and
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
+    upload_levels(list, resource, first, false);
+}
+
+fn upload_levels(list: &HostList, resource: This, first: u32, under: bool) {
     let first = if crate::resource::held_only() { first } else { 0 };
     let host_written = HOST_WRITTEN
         .lock()
@@ -829,8 +893,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         .is_some_and(|set| set.contains(&(resource as usize)));
     // shortcut: a texture the host copied into keeps the host's contents
     // even if the title later writes its memory too.
-    if host_written {
+    if host_written && !under {
         return;
+    }
+    if protect_card_copies() && PICKING.get().is_none() {
+        let _ = list.first_use(KEEP_TITLE | resource as usize);
     }
     // Once a list for each first level; not again for one that the list's
     // upload of larger ones held too.
@@ -896,6 +963,9 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
     let number = retry_indexed_uploads().then(|| copy.uploads.recorded(staging.first));
     list.defer_texture(PreludeUpload {
+        under,
+        left_out: 0,
+        card_wrote: 0,
         number,
         staging,
         copy,
@@ -966,6 +1036,9 @@ fn claim_upload(
 /// before deciding whether `HostList::prelude` must record `CopyTextureRegion`.
 #[derive(Clone)]
 pub(crate) struct PreludeUpload {
+    under: bool,
+    left_out: u64,
+    card_wrote: u64,
     number: Option<u64>,
     pub(crate) staging: Arc<Staging>,
     pub(crate) copy: Arc<crate::resource::HostTexture>,
@@ -982,10 +1055,28 @@ impl PreludeUpload {
     /// Called on the submitting thread after `self.staging.refresh()` has
     /// completed for this submission. Returns `Some(first_upload)` when the
     /// list's prelude must record `CopyTextureRegion` into `self.copy.texture`.
-    pub(crate) fn finish_refresh(&self) -> Option<bool> {
+    pub(crate) fn finish_refresh(&mut self) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
         if let Some(number) = self.number {
             self.copy.uploads.sent(number, self.staging.first);
+        }
+        let protect = protect_card_copies();
+        let mine = if protect {
+            (0..self.staging.footprints.len()).fold(0, |mask, i| mask | sub_bit(self.subresource(i)))
+        } else {
+            0
+        };
+        if protect {
+            self.card_wrote = self.copy.card_wrote.load(Relaxed);
+            let filled = self.copy.card_filled.load(Relaxed);
+            self.left_out = self.card_wrote & if self.under { EVERY_SUB } else { filled };
+            if mine != 0 && mine & !self.left_out == 0
+            {
+                if self.staging.first == self.staging.level0 && self.copy.grown.swap(false, Relaxed) {
+                    crate::descriptor::host::levels_changed_after(self.staging.memory as u64);
+                }
+                return None;
+            }
         }
         let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
             #[cfg(feature = "diagnostics")]
@@ -1017,10 +1108,18 @@ impl PreludeUpload {
             if waiting {
                 crate::descriptor::host::levels_waiting(self.staging.memory as u64);
             }
-        } else {
+        } else if self.left_out == 0 {
             self.staging.note_held();
         }
+        if protect {
+            let whole = if self.staging.first == self.staging.level0 { EVERY_SUB } else { mine & !sub_bit(63) };
+            self.copy.card_filled.fetch_or(whole & !self.left_out, Relaxed);
+        }
         Some(first_upload)
+    }
+
+    fn subresource(&self, index: usize) -> u32 {
+        self.staging.first - self.staging.level0 + index as u32
     }
 
     /// Records `CopyTextureRegion` (and any `texstore` prefill) onto `cmd_list`
@@ -1031,7 +1130,11 @@ impl PreludeUpload {
         let texture = &self.copy.texture;
         // A host copy made whole from the store (`crate::texstore`): its larger
         // levels, once, before the ones from title memory.
-        let prefill = self.copy.prefill.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let prefill = if self.card_wrote == 0 {
+            self.copy.prefill.lock().unwrap_or_else(|e| e.into_inner()).take()
+        } else {
+            None
+        };
         if let Some((levels, bytes)) = prefill
             && prefill_levels(host_list, cmd_list, &self.copy, levels, &bytes)
         {
@@ -1040,12 +1143,16 @@ impl PreludeUpload {
         // The staging buffer lives as long as `self.staging`, which the list's
         // deferred steps hold until the list is reset after GPU completion.
         for (i, footprint) in self.staging.footprints.iter().enumerate() {
+            let sub = self.subresource(i);
+            if self.left_out & sub_bit(sub) != 0 {
+                continue;
+            }
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
                 pResource: unsafe { std::mem::transmute_copy(texture) },
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    SubresourceIndex: self.staging.first - self.staging.level0 + i as u32,
+                    SubresourceIndex: sub,
                 },
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1117,6 +1224,10 @@ fn prefill_levels(
         unsafe { cmd_list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
     copy.prefilled.store(levels, Relaxed);
+    if protect_card_copies() {
+        let subs = (1u64 << levels.min(63)) - 1;
+        copy.card_filled.fetch_or(subs, Relaxed);
+    }
     crate::texstore::PREFILLED.fetch_add(1, Relaxed);
     true
 }
@@ -1146,7 +1257,7 @@ impl Drop for Claimed {
 
 /// Records copies of zeros into every subresource of `texture`, which is in
 /// the copy destination state.
-pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12Resource) {
+pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12Resource) -> bool {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
     let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize) };
@@ -1159,10 +1270,10 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
             .GetCopyableFootprints(&d, 0, count, 0, Some(footprints.as_mut_ptr()), None, None, Some(&mut bytes));
     }
     if bytes == 0 || bytes == u64::MAX {
-        return;
+        return false;
     }
     let Some((buffer, data)) = list.upload(host, bytes) else {
-        return;
+        return false;
     };
     // SAFETY: a mapped buffer of `bytes` bytes, just made.
     unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
@@ -1182,6 +1293,7 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
+    true
 }
 
 /// Levels on demand (`crate::tiles`): the card itself is about to write

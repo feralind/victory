@@ -1183,6 +1183,9 @@ pub(crate) struct HostTexture {
     pub(crate) grown: std::sync::atomic::AtomicBool,
     /// What the last submitted upload put in it.
     pub(crate) holds: std::sync::Arc<Holds>,
+    /// Subresources written by earlier GPU copies, and those initialized whole.
+    pub(crate) card_wrote: std::sync::atomic::AtomicU64,
+    pub(crate) card_filled: std::sync::atomic::AtomicU64,
     pub(crate) uploads: crate::texture::Uploads,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
@@ -2569,6 +2572,8 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
+            card_wrote: Default::default(),
+            card_filled: Default::default(),
             uploads: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             prefill: Default::default(),
@@ -2597,6 +2602,8 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
+            card_wrote: Default::default(),
+            card_filled: Default::default(),
             uploads: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             prefill: Default::default(),

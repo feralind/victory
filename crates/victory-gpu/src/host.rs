@@ -2693,6 +2693,8 @@ struct Deferred {
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
+    /// Host texture copies written by this list, with copied and fully filled masks.
+    card_copied: ByCopy<(std::sync::Arc<crate::resource::HostTexture>, u64, u64)>,
     /// (fxceless 19a45d1) The last card-written source copied into each
     /// aliased host texture in this list (`crate::texture::alias`).
     texture_aliases: std::collections::HashMap<usize, usize>,
@@ -8991,6 +8993,19 @@ impl HostList {
         self.deferred().copies.push(Step::Host(Box::new(work), (from, from + len)));
     }
 
+    /// Whether this list initializes any subresource of the copy through the GPU.
+    pub(crate) fn fills_card_copy(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> bool {
+        self.deferred().card_copied.get(&(std::sync::Arc::as_ptr(copy) as usize)).is_some_and(|entry| entry.2 != 0)
+    }
+
+    /// Records the subresources written by this list, and those written whole.
+    pub(crate) fn card_copies(&self, copy: std::sync::Arc<crate::resource::HostTexture>, subs: u64, whole: u64) {
+        let mut deferred = self.deferred();
+        let at = deferred.card_copied.entry(std::sync::Arc::as_ptr(&copy) as usize).or_insert((copy, 0, 0));
+        at.1 |= subs;
+        at.2 |= whole;
+    }
+
     /// Brings a texture's staging buffer up to date when the list is
     /// submitted and records its upload on the prelude if changed, keeping
     /// both staging and host texture alive until the list is reset.
@@ -9221,9 +9236,17 @@ impl HostList {
         // buffer changed so `self.prelude` uploads them on this exact submission.
         batch.refresh_textures();
         let mut uploads = Vec::new();
-        for upload in textures {
+        for mut upload in textures {
             if let Some(first_upload) = upload.finish_refresh() {
                 uploads.push((upload, first_upload));
+            }
+        }
+        // Uploads in the list itself land before its copies. Only later
+        // lists must preserve what this list wrote.
+        if crate::texture::protect_card_copies() {
+            for (copy, subs, whole) in deferred.card_copied.values() {
+                copy.card_wrote.fetch_or(*subs, Ordering::Relaxed);
+                copy.card_filled.fetch_or(*whole, Ordering::Relaxed);
             }
         }
         (uploads, wrote_heap)
