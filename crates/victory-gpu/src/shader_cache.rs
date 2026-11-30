@@ -123,6 +123,8 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            "VICTORY_BVH_MISS",
+            "VICTORY_BVH_BUILDER",
             "VICTORY_EARLY_DEPTH",
             "VICTORY_D16_BITS",
             "VICTORY_NAN_GUARD",
@@ -143,6 +145,10 @@ fn build() -> [u8; 32] {
         // their key.
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
+        }
+        // Only when off (default on), so the cache made with it on keeps its key.
+        if !victory_shader::emit::raw_typed_loads() {
+            bytes.extend_from_slice(b"VICTORY_RAW_TYPED_LOADS=0");
         }
         bytes
     });

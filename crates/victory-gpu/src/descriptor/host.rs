@@ -1366,12 +1366,21 @@ fn view_stride(view: &View) -> Option<u32> {
 /// What else the table of strides says of a typed buffer view of an integer
 /// format (`victory_shader::emit::VIEW_INTEGER`); 0 for any other view.
 fn view_kind(view: &View) -> u32 {
-    use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
-    match view_elements(view) {
+    use victory_shader::emit::{VIEW_INTEGER, VIEW_OFF_TWIN, VIEW_SIGNED};
+    let kind = match view_elements(view) {
         Some((0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62)) => VIEW_INTEGER,
         Some((0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64)) => VIEW_INTEGER | VIEW_SIGNED,
         _ => 0,
-    }
+    };
+    // Its raw twin is null or displaced when it begins off 16 bytes (`twin_window`).
+    let off = kind != 0 && buffer_range(view).is_some_and(|(start, _)| off_twin(start));
+    kind | if off { VIEW_OFF_TWIN } else { 0 }
+}
+
+/// Whether a view beginning at `start` has a raw twin that may not begin
+/// where it does (Windows makes raw views on 16 bytes only).
+fn off_twin(start: u64) -> bool {
+    start % 16 != 0
 }
 
 /// The table by slot's dword for a slot showing `view`: its stride with its
@@ -4371,7 +4380,7 @@ fn buffer_srv(
                 desc.Anonymous.Buffer.NumElements = count - by / 4;
                 // SAFETY: a live buffer and a slot of our heap.
                 unsafe { host.device.CreateShaderResourceView(&shadow.buffer, Some(&desc), twin) };
-            } else if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            } else if by > 0 && !(twin_movable(twin, by) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -4503,7 +4512,7 @@ fn buffer_uav(
                 desc.Anonymous.Buffer.NumElements = count - by / 4;
                 // SAFETY: a live buffer and a slot of our heap.
                 unsafe { host.device.CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin) };
-            } else if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            } else if by > 0 && !(twin_movable(twin, by) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -6114,6 +6123,8 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
         assert_eq!(slot_word(&uav(57, 0, 0)), 2 | VIEW_INTEGER, "R16_UINT");
         assert_eq!(slot_word(&View::Constant(0, 256)), 0, "constant buffer");
+        assert!(off_twin(0x1002) && off_twin(0x1008) && !off_twin(0x1010), "off 16 bytes");
+        assert_eq!(victory_shader::emit::VIEW_OFF_TWIN & victory_shader::emit::VIEW_STRIDE_BITS, 0);
     }
 
     /// With `VICTORY_RAW_TYPED_LOADS` the dynamic slots tables are copied
@@ -7123,6 +7134,7 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            LIST_VIEWS_RANGE.with(|r| r.set((start, start + step * Self::SLOTS as usize)));
             Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
         }
     }
@@ -7135,6 +7147,23 @@ impl ListViews {
 
 thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
+    /// This thread's `ListViews` heap as a CPU handle range, readable without borrowing `LIST_VIEWS`.
+    static LIST_VIEWS_RANGE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Whether [`move_raw`] may patch the twin at `at`: the staged slot, or (`VICTORY_RAW_VIEW_FIX=1`) any slot of this
+/// thread's `ListViews` heap, which the card never sees. Without it, on Windows the twins made there went null:
+/// ~550 a frame at the beach, the tree batch cull's second dispatch read zeros and trees blinked out
+/// (see [`twin_exact`]). Ported from klbf-lab (`KLBF_RAW_VIEW_FIX`). Only views on a dword (`by % 4 == 0`), as
+/// [`twin_exact`]: a raw read of one 2 bytes into a dword reads its neighbour's values (arms/tattoos in coloured
+/// squares, Tom's run 2026-11-29 01:30); those stay null.
+fn twin_movable(at: D3D12_CPU_DESCRIPTOR_HANDLE, by: u32) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if staged(false, 1).is_some_and(|s| s.ptr == at.ptr) {
+        return true;
+    }
+    let (start, end) = LIST_VIEWS_RANGE.with(std::cell::Cell::get);
+    by % 4 == 0 && *ON.get_or_init(|| crate::switch::on("VICTORY_RAW_VIEW_FIX")) && start != 0 && (start..end).contains(&at.ptr)
 }
 
 /// The view the record `words` names, as this thread made it for `recording`.

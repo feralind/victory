@@ -11548,6 +11548,25 @@ impl Host {
             copy.reset();
             copy.keep(texture);
             let list = &copy.list;
+            // Frame generation: the UI plane goes to its UI layer (laid over real and generated frames alike), the
+            // frame stays UI-free. Composed in here, the UI was warped with the scene: subtitles and the map torn
+            // and doubled along moving things (Series X with VICTORY_UI_FIT=4 presents its UI as a second plane).
+            #[cfg(feature = "diagnostics")]
+            let planes = match planes {
+                Some((over, over_state, ..)) if p.framegen.is_some() => {
+                    let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                    if over_state != read {
+                        list.ResourceBarrier(&[transition(over, over_state, read)]);
+                    }
+                    copy.keep(over);
+                    let kept = crate::framegen::keep_ui_layer(&self.device, copy, over, [width, height], Some(1.0));
+                    if over_state != read {
+                        list.ResourceBarrier(&[transition(over, read, over_state)]);
+                    }
+                    if kept == Some(true) { None } else { planes }
+                }
+                other => other,
+            };
             let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
                 copy.keep(over);
                 if let Some(composer) = p.composer.as_mut() {

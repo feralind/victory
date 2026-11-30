@@ -550,6 +550,14 @@ static ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 /// Whether the proxy was last told to wait on fence events ([`fence_waits`]).
 static PACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// `VICTORY_FG_DEBUG_VIEW=1`: FidelityFX draws its own debug view (its inputs: motion vectors, depth, the
+/// interpolated frame) over the picture, `FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW`. For finding why moving
+/// objects (the boat over its wake) come out dragged in generated frames. Off by default.
+fn debug_view() -> u32 {
+    static FLAGS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FLAGS.get_or_init(|| if crate::switch::on("VICTORY_FG_DEBUG_VIEW") { 1 << 2 } else { 0 })
+}
+
 /// The title's UI layer for the proxy swap chain (`VICTORY_FG_UI_LAYER=0`:
 /// not, the frame before the UI as HUD-less colour only): our copy of it,
 /// its size, whether it was ever copied into, the copies no present took.
@@ -585,13 +593,19 @@ pub(crate) fn keep_ui_layer(
     }
     // SAFETY: a live resource.
     let desc = unsafe { layer.GetDesc() };
-    let size = [desc.Width as u32, desc.Height];
-    if desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM || desc.SampleDesc.Count != 1 || size != frame_size {
+    let layer_size = [desc.Width as u32, desc.Height];
+    // A UI canvas of twice the frame (`VICTORY_UI_FIT=4`: 4K UI at 1080p) is shrunk into our frame-size copy;
+    // refused before, the UI stayed in the frame and frame generation smeared it.
+    let double = layer_size == [frame_size[0] * 2, frame_size[1] * 2];
+    if desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM || desc.SampleDesc.Count != 1 || (layer_size != frame_size && !double) {
         return None;
     }
+    let size = frame_size;
+    let scale = scale.or(double.then_some(1.0));
     let mut kept = UI_LAYER.lock().unwrap_or_else(|e| e.into_inner());
     if kept.as_ref().is_none_or(|k| k.size != size) {
-        let texture = hudless_texture(device, size, crate::compose::ui_scale().is_some())?;
+        // Drawn into by `record_ui` whenever there is a scale (a render target), else copied into.
+        let texture = hudless_texture(device, size, scale.is_some())?;
         *kept = Some(UiLayer { texture, size, used: false, pending: 0 });
     }
     let k = kept.as_mut()?;
@@ -599,6 +613,10 @@ pub(crate) fn keep_ui_layer(
     let scaled = scale.is_some_and(|scale| {
         crate::compose::record_ui(list, layer, &k.texture, size, scale, Some(before))
     });
+    if scale.is_some() && !scaled {
+        // The scaled draw failed; a copy cannot change size and the layer may not be a copy source: as before.
+        return None;
+    }
     // SAFETY: an open list; both live and of one size and format.
     unsafe {
         let written = if scaled {
@@ -933,7 +951,7 @@ impl Presentation {
                 },
                 _ => Resource { resource: null_mut(), description: [0; 8], state: 0 },
             },
-            flags: 0,
+            flags: debug_view(),
             only_generated: false,
             rect: [0, 0, display[0] as i32, display[1] as i32],
             id: self.next_id,
@@ -1034,6 +1052,11 @@ impl Presentation {
         let flags = input.frame.flags & MOTION_DEPTH_FLAGS;
         let key = (display, input.frame.render, flags);
         if self.key != Some(key) {
+            tracing::info!(
+                screen = ?key.0, render = ?input.frame.render, title_flags = format_args!("{:#x}", input.frame.flags),
+                motion = ?input.frame.motion_desc, motion_scale = ?input.frame.motion_scale, depth = ?input.frame.depth_desc,
+                "FidelityFX frame generation: the title's motion and depth as given (renewing the generator)"
+            );
             self.renew(chain, device, key);
         }
         self.before_ui = take_before_ui(display);

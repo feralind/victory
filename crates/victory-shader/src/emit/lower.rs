@@ -13095,7 +13095,7 @@ impl<'a> Lower<'a> {
                 && let Some(word) = self.slot_word(src, true)?
             {
                 let size = 2 * count;
-                let bits = self.s.m.i32(super::shader::VIEW_INTEGER | super::shader::VIEW_STRIDE_BITS);
+                let bits = self.s.m.i32(super::shader::VIEW_INTEGER | super::shader::VIEW_OFF_TWIN | super::shader::VIEW_STRIDE_BITS);
                 let want = self.s.m.i32(super::shader::VIEW_INTEGER | size);
                 let kind = self.s.m.bin(c, Bin::And, word, bits);
                 let taken = self.s.m.cmp(c, pred::EQ, kind, want);
