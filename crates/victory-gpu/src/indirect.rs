@@ -136,7 +136,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             g = uint3(0, 0, 0);
         }
         asked = g.x;
+#ifdef ONE_DIM
+        // The title's terrain tessellation leaves (x, 0, 0). Its mesh programs
+        // run one dimension, as direct dispatch already does (ReTerryDavis/ReVIctory).
+        bool one = g.x > 0;
+        g = uint3(min(g.x, 65535u), one ? 1u : min(g.y, 1u), one ? 1u : min(g.z, 1u));
+#else
         g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+#endif
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
@@ -305,7 +312,12 @@ fn rest() -> u32 {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let shore = if std::env::var_os("VICTORY_UP_SHORE").is_some_and(|v| v == "1") {
+        "#define ONE_DIM\n"
+    } else {
+        ""
+    };
+    let source = &format!("#define WIDEST {}u\n#define REST {}\n{shore}{source}", widest(amd(device)), rest());
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
