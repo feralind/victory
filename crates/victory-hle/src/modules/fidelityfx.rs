@@ -47,6 +47,7 @@ const DISPATCH_UPSCALE: u64 = 0x1_0001;
 const CONSOLE_BACKEND: u64 = 0x100_0002;
 const HOST_BACKEND: u64 = 2;
 const GET_VERSIONS: u64 = 4;
+const OVERRIDE_VERSION: u64 = 5;
 const GET_PROVIDER_VERSION: u64 = 6;
 const MEMORY_USAGE_WITH_DEVICE: u64 = 0x1_0009;
 
@@ -129,6 +130,37 @@ struct ProviderVersion {
     name: *const c_char,
 }
 
+/// `ffxOverrideVersion`: the version to make, by an id the versions query
+/// gave.
+#[repr(C)]
+struct OverrideVersion {
+    header: Header,
+    id: u64,
+}
+
+const _: () = assert!(size_of::<OverrideVersion>() == 0x18);
+
+/// The upscaler version explicitly requested. "auto" chooses FSR 4 with
+/// FSR4_UPGRADE=1 and FSR 3 otherwise.
+fn wanted_version() -> Option<String> {
+    let value = std::env::var("VICTORY_FSR_VERSION").ok()?;
+    match value.trim() {
+        "" | "0" => None,
+        "auto" => Some(if std::env::var_os("FSR4_UPGRADE").is_some_and(|v| v == "1") { "4" } else { "3" }.into()),
+        version => Some(version.to_owned()),
+    }
+}
+
+/// Of the versions the DLL offers (ids and names, as it lists them, newest
+/// first; the DLL marks its default with " *"), the first that is `wanted`
+/// or begins with `wanted` and a dot.
+fn pick_version<'a>(offered: &'a [(u64, String)], wanted: &str) -> Option<&'a (u64, String)> {
+    offered.iter().find(|(_, name)| {
+        let name = name.trim_end_matches('*').trim();
+        name == wanted || name.strip_prefix(wanted).is_some_and(|rest| rest.starts_with('.'))
+    })
+}
+
 type Create = unsafe extern "C" fn(*mut *mut c_void, *mut Header, *const c_void) -> u32;
 type Destroy = unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> u32;
 /// Configure, query and dispatch.
@@ -141,6 +173,7 @@ struct Host {
     query: Call,
     dispatch: Call,
     device: ID3D12Device,
+    version: Option<u64>,
 }
 
 // SAFETY: D3D12 devices are free-threaded; the rest is code.
@@ -225,7 +258,7 @@ fn load(dir: &Path) -> Result<(Host, String), String> {
     };
     let device = victory_gpu::external::host_device().ok_or("there is no host GPU")?;
     // SAFETY: the API's exports, with its signatures.
-    let host = unsafe {
+    let mut host = unsafe {
         Host {
             create: std::mem::transmute::<*const c_void, Create>(find(c"ffxCreateContext")?),
             destroy: std::mem::transmute::<*const c_void, Destroy>(find(c"ffxDestroyContext")?),
@@ -233,15 +266,25 @@ fn load(dir: &Path) -> Result<(Host, String), String> {
             query: std::mem::transmute::<*const c_void, Call>(find(c"ffxQuery")?),
             dispatch: std::mem::transmute::<*const c_void, Call>(find(c"ffxDispatch")?),
             device,
+            version: None,
         }
     };
-    let versions = versions(&host)?;
-    Ok((host, versions))
+    let wanted = wanted_version();
+    let (offered, names) = versions(&host, wanted.is_some())?;
+    if let Some(wanted) = wanted {
+        if let Some((id, name)) = pick_version(&offered, &wanted) {
+            host.version = Some(*id);
+            tracing::info!(wanted, name, "FidelityFX: the upscaler version made");
+        } else {
+            tracing::warn!(wanted, "FidelityFX: the DLL does not offer the requested upscaler version");
+        }
+    }
+    Ok((host, names))
 }
 
 /// The upscaler versions the host DLL offers for the host GPU, by name; an
 /// error if none.
-fn versions(host: &Host) -> Result<String, String> {
+fn versions(host: &Host, select: bool) -> Result<(Vec<(u64, String)>, String), String> {
     let mut count = 0u64;
     let mut query = GetVersions {
         header: Header {
@@ -262,23 +305,33 @@ fn versions(host: &Host) -> Result<String, String> {
         ));
     }
     let mut names = vec![null::<c_char>(); count as usize];
+    let mut ids = if select { vec![0u64; count as usize] } else { Vec::new() };
     query.names = names.as_mut_ptr();
-    // SAFETY: as above, with room for `count` names.
-    unsafe { (host.query)(null_mut(), &mut query.header) };
-    Ok(names
-        .iter()
-        .filter(|n| !n.is_null())
+    if select {
+        query.ids = ids.as_mut_ptr();
+    }
+    // SAFETY: the query has room for count names and, if requested, ids.
+    let code = unsafe { (host.query)(null_mut(), &mut query.header) };
+    let names: Vec<_> = names
+        .iter().enumerate()
+        .filter(|(_, name)| !name.is_null())
         // SAFETY: NUL-terminated names the DLL keeps.
-        .map(|&n| unsafe { CStr::from_ptr(n) }.to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join(", "))
+        .map(|(index, &name)| (index, unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned()))
+        .collect();
+    let description = names.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(", ");
+    let offered = if select && code == OK {
+        names.into_iter().map(|(index, name)| (ids[index], name)).collect()
+    } else {
+        Vec::new()
+    };
+    Ok((offered, description))
 }
 
 /// Puts the host backend after the title's upscaler description, in place
 /// of the console's backend that follows it (where the title puts it);
 /// anywhere else the console's is left for the host DLL to ignore, ours
 /// coming first.
-fn link(upscale: &mut CreateUpscale, backend: &mut Backend) {
+fn link(upscale: &mut CreateUpscale, backend: &mut Backend, version: Option<&mut OverrideVersion>) {
     let after = upscale.header.next;
     // SAFETY: the title's chain.
     backend.header.next = match unsafe { after.as_ref() } {
@@ -286,6 +339,10 @@ fn link(upscale: &mut CreateUpscale, backend: &mut Backend) {
         _ => after,
     };
     backend.header.kind = HOST_BACKEND;
+    if let Some(version) = version {
+        version.header.next = backend.header.next;
+        backend.header.next = &raw mut version.header;
+    }
     upscale.header.next = &raw mut backend.header;
 }
 
@@ -337,7 +394,11 @@ extern "C" fn ffxCreateContext(
         },
         device: host.device.as_raw(),
     };
-    link(&mut upscale, &mut backend);
+    let mut version = host.version.map(|id| OverrideVersion {
+        header: Header { kind: OVERRIDE_VERSION, next: null_mut() },
+        id,
+    });
+    link(&mut upscale, &mut backend, version.as_mut());
     // SAFETY: a PC chain; the title's later descriptions live for the call.
     let code = unsafe { (host.create)(context, &mut upscale.header, memory) };
     if code != OK {
@@ -570,7 +631,7 @@ mod tests {
             header: header(0, null_mut()),
             device: 0x5678 as *mut c_void,
         };
-        link(&mut upscale, &mut backend);
+        link(&mut upscale, &mut backend, None);
         assert_eq!(upscale.header.next, &raw mut backend.header);
         assert_eq!(backend.header.kind, HOST_BACKEND);
         assert_eq!(backend.header.next, &raw mut version);
@@ -580,7 +641,7 @@ mod tests {
             header: header(CREATE_UPSCALE, &raw mut version),
             ..upscale
         };
-        link(&mut upscale, &mut backend);
+        link(&mut upscale, &mut backend, None);
         assert_eq!(backend.header.next, &raw mut version);
     }
 
