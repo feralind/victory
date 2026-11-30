@@ -30,6 +30,7 @@ mod guarded;
 #[cfg(windows)]
 pub mod descriptor_sites;
 pub mod frame_rate;
+pub mod glass_ssr;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod patch;
 pub mod prepare;

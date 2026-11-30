@@ -243,6 +243,10 @@ pub fn run(
                 matches!(console, Console::SeriesX),
             )
         };
+        // Experimental glass screen-space reflections (VICTORY_GLASS_SSR=1, off by default): the
+        // reflection pre-pass mask 0x05 -> 0x07, so glass marches the screen instead of only tracing rays.
+        // SAFETY: as above.
+        unsafe { victory_loader::glass_ssr::apply_asked(image.base(), size) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

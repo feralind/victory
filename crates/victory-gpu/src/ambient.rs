@@ -67,15 +67,25 @@ pub(crate) enum Role {
     /// Adds the lamps' light to what the air scatters (the last program
     /// that writes that volume before it is summed up along the view).
     Air,
-    /// Resolves the traced reflections.
+    /// Resolves the traced reflections of opaque surfaces.
     Reflect,
+    /// Resolves the traced reflections of glass (`CS_TemporalResolve1_Alpha`): held by
+    /// `VICTORY_REFLECT_GLASS` ([`glass`]).
+    Glass,
+    /// Spatially filters the alpha light froxels (`CS_SpatialFilterAlpha`: glass, smoke,
+    /// particles, haze): bounded by `VICTORY_AMBIENT_ALPHA` ([`alpha`]).
+    Alpha,
 }
 
 /// The program's part in this, by its name in the container.
 pub(crate) fn role(container: &[u8]) -> Option<Role> {
     let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
-    if has(b"CS_TemporalResolve2_Opaque") || has(b"CS_TemporalResolve1_Alpha") {
+    if has(b"CS_TemporalResolve2_Opaque") {
         Some(Role::Reflect)
+    } else if has(b"CS_TemporalResolve1_Alpha") {
+        Some(Role::Glass)
+    } else if has(b"CS_SpatialFilterAlpha") {
+        Some(Role::Alpha)
     } else if has(b"CS_ScreenProbes_TemporalResolve") {
         Some(Role::Resolve)
     } else if has(b"CS_CacheScreenSpaceRadiance") {
@@ -95,10 +105,18 @@ pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
-/// Where the reflections' resolves write them: the first of these places
-/// that holds a 2D image of their format (the opaque surfaces' resolve has it
-/// at the first, the transparent ones' at the second; a buffer at the first).
+/// Where `CS_SpatialFilterAlpha` writes the filtered alpha light froxels (32x16x64, R11G11B10F; next frame's
+/// history too). ReVIctory's `ALPHA`, found in its capture-2 of this title.
+pub(crate) const ALPHA: (u8, u32) = (1, 24);
+/// Where the opaque surfaces' resolve (`CS_TemporalResolve2_Opaque`) writes its reflections: the first of these
+/// places that holds a 2D image of their format. (Not ReVIctory's (1, 144) second: with it faces came out yellow,
+/// necks blue and red, run 2026-11-30 03:3x.)
 pub(crate) const REFLECTIONS: [(u8, u32); 2] = [(1, 128), (1, 136)];
+/// Where the glass resolve (`CS_TemporalResolve1_Alpha`) writes its reflections: (1, 136), else (1, 152) (ReVIctory's
+/// `REFLECTED_1`, from its capture of this title). Never (1, 128): in that program another 2D image of the same
+/// integer format can lie there, and holding it as packed colour scrambled it every frame: the noise of rows of
+/// dashes over window panes seen from close by (F9 runs 2026-11-30 03:20, and the T7 shots of 2026-11-29).
+pub(crate) const GLASS_REFLECTIONS: [(u8, u32); 2] = [(1, 136), (1, 152)];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -202,6 +220,32 @@ fn reflect() -> f32 {
 
 /// The multiple when the switch is unset.
 const REFLECT: f32 = 1.0;
+
+/// The most a glass reflection may hold, as a multiple of the light around (`VICTORY_REFLECT_GLASS=<multiple>`;
+/// `0` or `off`: the title's own). Unset: as [`reflect`], which held glass until it had its own switch.
+/// Ported in name from ReTerryDavis/ReVIctory; its sky-lit test (outdoors keeps the title's value) is not here:
+/// like the opaque bound, this one acts out of doors too.
+fn glass() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| std::env::var("VICTORY_REFLECT_GLASS").map_or_else(|_| reflect(), |v| parse_reflect(&v)))
+}
+
+/// The most the alpha light froxels hold, as a multiple of the light around (`VICTORY_AMBIENT_ALPHA=<multiple>`;
+/// unset, `0` or `off`: what the title has). Without rays every froxel that missed holds the sky probe's light,
+/// indoors too, and the glass resolve spreads it over the pane: a glowing, milky window. The bound is the air's
+/// (`clear_air`): the room's slow mean near the eye, the surface seen in that direction further out (so towards a
+/// real window the outdoors stays bright), zeros untouched. From ReTerryDavis/ReVIctory (default 2 there).
+fn alpha() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_ALPHA").unwrap_or_default();
+        let held = set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0);
+        if held > 0.0 {
+            tracing::info!(held, "alpha light froxels held to a multiple of the light around (VICTORY_AMBIENT_ALPHA)");
+        }
+        held
+    })
+}
 
 fn parse_reflect(set: &str) -> f32 {
     let set = set.trim();
@@ -728,6 +772,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Reflect && (reflect() == 0.0 || ab_off) {
         return false;
     }
+    if role == Role::Glass && (glass() == 0.0 || ab_off) {
+        return false;
+    }
+    if role == Role::Alpha && (constant > 0.0 || alpha() == 0.0) {
+        return false;
+    }
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -753,11 +803,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let (least, most) = bounds();
     let most = match role {
         Role::Reflect => reflect(),
+        Role::Glass => glass(),
         _ => most,
     };
     words[9] = most.to_bits();
     words[15] = least.to_bits();
-    words[10] = air().to_bits();
+    // `clear_air` caps by this multiple: the alpha froxels' own.
+    words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
     words[11] = u32::from(crate::lightprobe::on());
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
@@ -786,8 +838,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
-            Role::Reflect => {
+            Role::Air | Role::Alpha => {
+                run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2))
+            }
+            Role::Reflect | Role::Glass => {
                 let [w, h] = views.size;
                 run(&pass.hold, w.div_ceil(8), h.div_ceil(8), 1)
             }
@@ -839,7 +893,9 @@ mod tests {
         assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
         let opaque = b"CS_TemporalResolve2_Opaque_FrameStatistics_357e0818";
         assert_eq!(role(opaque), Some(Role::Reflect));
-        assert_eq!(role(b"CS_TemporalResolve1_Alpha_68979fba"), Some(Role::Reflect));
+        assert_eq!(role(b"CS_TemporalResolve1_Alpha_68979fba"), Some(Role::Glass));
+        assert!(!GLASS_REFLECTIONS.contains(&REFLECTIONS[0]), "glass never holds the opaque resolve's first place");
+        assert_eq!(role(b"..CS_SpatialFilterAlpha_0b922bb7.."), Some(Role::Alpha));
         assert_eq!(role(b"CS_TemporalResolve"), None);
     }
 

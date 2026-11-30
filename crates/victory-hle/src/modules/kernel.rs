@@ -415,14 +415,34 @@ pub extern "C" fn __p___argv() -> *mut *mut *mut c_char {
 /// host's scheduler took pity, and the loading that waits for it with it
 /// (run stream-3: loads seen to be done 1.1 s late on average, 4.8 s at
 /// worst). `VICTORY_TITLE_PRIORITIES=0`: as the title sets them.
+///
+/// `VICTORY_TITLE_PRIORITIES=normal`: those threads (and the title's "below normal" ones) run at "normal", level
+/// with our own workers (list translation, submission, texture passes), which at "normal" took the processors
+/// first; police uniforms showed grey for seconds while the streaming that brings their textures waited.
 fn title_priority(asked: i32) -> i32 {
+    static NORMAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let normal = *NORMAL.get_or_init(|| std::env::var("VICTORY_TITLE_PRIORITIES").is_ok_and(|v| v.trim() == "normal"));
+    title_priority_with(asked, normal)
+}
+
+fn title_priority_with(asked: i32, normal: bool) -> i32 {
     const IDLE: i32 = -15;
     const LOWEST: i32 = -2;
     const BELOW_NORMAL: i32 = -1;
     match asked {
+        IDLE..=LOWEST if normal => 0,
+        BELOW_NORMAL if normal => 0,
         IDLE..=LOWEST => BELOW_NORMAL,
         other => other,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn title_priorities_raise_the_low_threads() {
+    // idle, lowest, below normal, normal, above normal
+    assert_eq!([-15, -2, -1, 0, 1].map(|p| title_priority_with(p, false)), [-1, -1, -1, 0, 1]);
+    assert_eq!([-15, -2, -1, 0, 1].map(|p| title_priority_with(p, true)), [0, 0, 0, 0, 1]);
 }
 
 /// [`title_priority`].

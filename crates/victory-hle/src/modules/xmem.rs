@@ -3796,7 +3796,7 @@ mod tests {
                             let looked = began.elapsed();
                             window.bytes().fill(t as u8);
                             let began = Instant::now();
-                            pages_written(page, 0, PAGE);
+                            pages_written(page, 0, PAGE, 0);
                             let took = (looked + began.elapsed()).as_nanos() as u64;
                             waited.fetch_add(took, Ordering::Relaxed);
                             worst.fetch_max(took, Ordering::Relaxed);

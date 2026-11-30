@@ -370,6 +370,12 @@ pub(crate) fn show_after() -> bool {
 /// byte of a texture in a block made that millisecond, its slot changed "at
 /// once" while lists sent before read that slot by index (its neighbours,
 /// shown after their upload, did not fault).
+/// Whether [`TextureQueue::in_order`] serves the slots looked at before longest due first (`VICTORY_FAIR_DUE`, on).
+fn fair_due() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FAIR_DUE").is_none_or(|v| v != "0"))
+}
+
 pub(crate) fn show_new_later() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_SHOW_NEW_LATER") {
@@ -492,6 +498,30 @@ fn neutral() -> Option<&'static ID3D12Resource> {
             }
         })
         .as_ref()
+}
+
+/// Whether a texture slot whose memory went (`HostHeap::texture_slot_gone`) shows [`neutral`], mid-grey, until
+/// its texture is back (`VICTORY_WAIT_STANDIN=1`; unset/`0`: a null view, black, as before). Only colour
+/// formats ([`colour_view`]). Off by default: with it on, plants turned purple again (runs 2026-11-30 02:45, 02:50),
+/// likely grey in foliage textures that hold packed data in a colour format.
+fn wait_standin() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_WAIT_STANDIN").is_ok_and(|v| matches!(v.trim(), "1" | "on")))
+}
+
+/// Whether `view` is a shader view of a colour texture: 8-bit RGBA/BGRA, BC1-3 or BC7 (not BC4/5, single
+/// channel, float or depth formats, which hold data).
+fn colour_view(view: &View) -> bool {
+    let format = match view {
+        View::Shader(_, Some(desc)) => desc[0],
+        View::Placed(false, resource, desc) if resource[0] != 1 => desc[0],
+        _ => return false,
+    };
+    is_colour_format(crate::resource::pc_format(format))
+}
+
+fn is_colour_format(format: u32) -> bool {
+    matches!(format, 27..=29 | 71..=72 | 74..=75 | 77..=78 | 87..=88 | 90..=93 | 97..=99)
 }
 
 /// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
@@ -1158,7 +1188,9 @@ impl TextureQueue {
     fn all_due(&self, frame: u64) -> Due {
         let mut due = Due::default();
         for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
-            due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
+            let fresh = w.looks == 0 && w.mapped == 0;
+            // Looked at before: by the frame it became due, for `in_order`.
+            due[usize::from(fresh)].push((if fresh { w.written } else { w.due }, index, w.write));
         }
         due
     }
@@ -1168,7 +1200,15 @@ impl TextureQueue {
     fn in_order([mut again, mut fresh]: Due, max: usize) -> Vec<(u32, u64)> {
         // By the number of the write, counted over the run.
         let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
-        again.sort_unstable_by(newest_first);
+        // Longest due first (`VICTORY_FAIR_DUE=0`: newest write first, as before). Newest first, a pass cut by its
+        // time or a refused staging buffer cut the same oldest slots every frame: one stayed due 4,397 frames
+        // (run 20261129-012048), and textures streamed in long after their view was written (police uniforms)
+        // showed seconds late.
+        if fair_due() {
+            again.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.2.cmp(&a.2)));
+        } else {
+            again.sort_unstable_by(newest_first);
+        }
         fresh.sort_unstable_by(newest_first);
         let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write)| (index, write)).collect();
         let (mut new, mut old) = (0, fresh.len());
@@ -2762,6 +2802,10 @@ impl HostHeap {
             return;
         }
         match view_at(key as u32, (key >> 32) as u32) {
+            // A colour texture streamed out reads mid-grey, not black ([`wait_standin`]).
+            Some(view) if wait_standin() && colour_view(&view) => {
+                let _ = neutral_for(&view, self.at(index));
+            }
             Some(view) => null_for(&view, self.at(index)),
             None => null_view(self.at(index)),
         }
@@ -6549,6 +6593,36 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         q.written(98, 14, 16, false);
         assert!(!q.due(15, 100).iter().any(|d| d.0 == 98));
         assert!(q.due(16, 100).iter().any(|d| d.0 == 98));
+    }
+
+    /// The grey stand-in is for colour formats only: depth, single-channel,
+    /// two-channel (normals, heights) and float textures keep reading zeros.
+    #[test]
+    fn the_wait_standin_greys_colour_formats_only() {
+        // R8G8B8A8_UNORM, _SRGB, BC1, BC3 sRGB, B8G8R8A8_UNORM, BC7.
+        for f in [28, 29, 71, 78, 87, 98] {
+            assert!(is_colour_format(f), "{f}");
+        }
+        // R32_FLOAT, D32_FLOAT, R16_UNORM, R8_UNORM, BC4, BC5, BC6H, R16G16B16A16_FLOAT, R10G10B10_XR.
+        for f in [41, 40, 56, 61, 80, 83, 95, 10, 89] {
+            assert!(!is_colour_format(f), "{f}");
+        }
+    }
+
+    /// Of the slots looked at before, the one due longest is served first,
+    /// though written before the others: a pass cut short reaches it.
+    #[test]
+    fn slots_looked_at_before_are_served_longest_due_first() {
+        let mut q = TextureQueue::default();
+        q.written(1, 1, 0, false);
+        let w1 = q.due(1, 10)[0].1;
+        q.later(1, w1, 1, 1); // due from frame 2
+        for i in 0..5u32 {
+            q.written(10 + i, 3, 0, false);
+            let w = q.due(3, 100).iter().find(|d| d.0 == 10 + i).unwrap().1;
+            q.later(10 + i, w, 3, 1); // due from frame 4
+        }
+        assert_eq!(q.due(4, 1)[0].0, 1);
     }
 
     /// Slots held back for lack of room on the card are not handed out
