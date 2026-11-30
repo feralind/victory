@@ -21,9 +21,17 @@ const LONGEST: Duration = Duration::from_secs(180);
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
 
+fn prepare_empty_cache() -> bool {
+    std::env::var_os("VICTORY_UP_PREPARE_EMPTY_CACHE").is_some_and(|v| v == "1")
+}
+
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
-    Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
+    let shaders = cfg.cache_subdir("shaders")?;
+    if prepare_empty_cache() {
+        return cfg.cache_subdir("pipelines");
+    }
+    Ok(shaders.with_file_name("pipelines"))
 }
 
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
@@ -45,6 +53,9 @@ fn warm(
     start_worker: impl Fn(&[usize], &std::fs::File) -> Result<Child> + Sync,
 ) -> Result<()> {
     let began = Instant::now();
+    if prepare_empty_cache() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
     let durable = known::warm_library();
     let fingerprint = if durable { format!("library-{fingerprint}") } else { fingerprint.to_owned() };
     let done_file = dir.join("warm-done.txt");
@@ -94,6 +105,9 @@ fn warm(
         bad.len(),
         all.len()
     );
+    if prepare_empty_cache() && keys.is_empty() {
+        println!("no pipelines recorded yet: play once, then Prepare again");
+    }
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
