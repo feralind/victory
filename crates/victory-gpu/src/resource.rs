@@ -1183,6 +1183,10 @@ pub(crate) struct HostTexture {
     pub(crate) grown: std::sync::atomic::AtomicBool,
     /// What the last submitted upload put in it.
     pub(crate) holds: std::sync::Arc<Holds>,
+    /// Subresources written by earlier GPU copies, and those initialized whole.
+    pub(crate) card_wrote: std::sync::atomic::AtomicU64,
+    pub(crate) card_filled: std::sync::atomic::AtomicU64,
+    pub(crate) uploads: crate::texture::Uploads,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
     /// Made whole from the store (`crate::texstore`): its levels below the
@@ -1581,6 +1585,62 @@ fn fills(desc: &ResourceDesc) -> bool {
 #[cfg(windows)]
 pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
+}
+
+/// Whether a texture described by `desc` gets its host copy when a view of
+/// it is written into a view heap, instead of on its first use: one the
+/// host writes through unordered access alone (no target or depth flag)
+/// whose texels take `most` bytes or fewer.
+///
+/// A host copy is made when a list names its texture. A target or a depth
+/// texture is always named, by the list that binds it. A texture written
+/// through unordered access may never be: the title's programs can take
+/// both the view they write and the view they read from the view heap by an
+/// index they read from a buffer, and then no list names it. The terrain's
+/// virtual texture does: its page table (256x256 R16_UINT, six levels) is
+/// written by `terrain_indirection_texture:CS_UpdateIndirection` and read
+/// by the tessellated terrain's `PS_TexturedDeferred` that way. Its slot
+/// waited for a whole run and read as nothing, so every lookup gave page 0:
+/// one tile of the atlas repeated over the ground next to water, and
+/// changed as the title drew that page again.
+///
+/// The size keeps this to tables. Of the 39 such textures nothing else had
+/// made after 4,200 frames at a beach, 33 were under 1 MiB (1.9 MiB
+/// together, the page table among them); the other six took 91 MiB.
+#[cfg(windows)]
+fn made_with_view(desc: &ResourceDesc, most: u64) -> bool {
+    const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+    const UNORDERED: u32 = 0x4;
+    if desc.dimension == BUFFER || desc.flags & TARGET_DEPTH_UNORDERED != UNORDERED {
+        return false;
+    }
+    let Some((bytes, block)) = element(desc.format) else {
+        return false;
+    };
+    let first = desc.width.div_ceil(block)
+        * u64::from(desc.height).div_ceil(block)
+        * bytes
+        * u64::from(desc.depth_or_array_size.max(1))
+        * u64::from(desc.sample_count.max(1));
+    // (All levels are a third more than the first.)
+    let all = if desc.mip_levels == 1 { first } else { first + first / 3 };
+    all <= most
+}
+
+/// Whether texture `this` gets its host copy when a view of it is written
+/// into a view heap ([`made_with_view`]). `VICTORY_UNORDERED_NOW_KB` is the
+/// most its texels take in KiB. The default is 0 (disabled).
+#[cfg(windows)]
+pub(crate) fn made_with_its_view(this: This) -> bool {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        std::env::var("VICTORY_UNORDERED_NOW_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .saturating_mul(1024)
+    });
+    !this.is_null() && most > 0 && made_with_view(&resource(this).desc, most)
 }
 
 /// Whether `this` is a texture whose host copy is not made yet (and may
@@ -2512,6 +2572,9 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
+            card_wrote: Default::default(),
+            card_filled: Default::default(),
+            uploads: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             prefill: Default::default(),
             prefilled: Default::default(),
@@ -2539,6 +2602,9 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
+            card_wrote: Default::default(),
+            card_filled: Default::default(),
+            uploads: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             prefill: Default::default(),
             prefilled: Default::default(),

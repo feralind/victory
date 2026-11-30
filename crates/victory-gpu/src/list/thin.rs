@@ -52,6 +52,37 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// How a list that binds a pipeline of the title's decoration bake is
+/// translated (`VICTORY_THIN_BAKE`; 0 when unset): 0, by our threads like
+/// any other, as before; 1, at the title's calls from that bind on, until it
+/// binds another pipeline, once what was written of the list before is
+/// translated; 2, as 1, and once all that any list handed over before is
+/// translated as well.
+///
+/// Why: the pass ahead of a bake draw (`crate::draw` `State::early_textures`)
+/// uploads into the bake's list every texture slot due at that moment, and a
+/// slot that is not due any more was taken by a list recorded, and so
+/// submitted, before. That holds when each call is translated at the call.
+/// Translated later and several lists at a time, a list recorded after the
+/// bake's (and submitted after it) could take a slot first: the bake then
+/// sampled a texture whose upload had not run, blocks of coloured noise baked
+/// into clothes for the whole scene (the opening of a new game). A frame has
+/// a handful of bake draws.
+pub(crate) fn in_order() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_THIN_BAKE").ok().as_deref().map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    })
+}
+
+/// Whether a draw with `pipeline` bound is translated at the call
+/// ([`in_order`]).
+fn bakes(pipeline: This) -> bool {
+    in_order() > 0 && crate::draw::bake_pipeline(pipeline)
+}
+
 /// Whether it is asked for.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -68,6 +99,7 @@ pub(super) struct Front {
     submitted: bool,
     /// The title's pipeline bound last (for [`dispatch_title`]).
     pipeline: usize,
+    here: bool,
 }
 
 impl Drop for Front {
@@ -91,11 +123,51 @@ impl Front {
     /// Begins a recording, with `pipeline` bound.
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
         self.leave();
-        self.recording = Some(Arc::new(Recording::new(kind)));
+        let recording = Arc::new(Recording::new(kind));
+        if in_order() >= 2 {
+            let mut live = held(&LIVE);
+            if live.len() >= 256 && live.len().is_power_of_two() {
+                live.retain(|r| r.strong_count() > 0);
+            }
+            live.push(Arc::downgrade(&recording));
+        }
+        self.recording = Some(recording);
         self.closed = false;
         self.submitted = false;
         self.pipeline = pipeline as usize;
+        self.here = false;
+        self.bound(bakes(pipeline));
         self.put(RESET, &[pipeline as u64]);
+    }
+
+    /// A pipeline is bound: whether one of the bake's ([`in_order`]). From
+    /// one on calls are translated at the call, once what is due before is
+    /// translated; from another one on they are written down again.
+    fn bound(&mut self, bakes: bool) {
+        if bakes == self.here || self.closed {
+            return;
+        }
+        if !bakes {
+            self.here = false;
+            return;
+        }
+        let Some(recording) = self.recording.clone() else { return };
+        self.hand_over();
+        if in_order() >= 2 {
+            let live: Vec<Arc<Recording>> = held(&LIVE).iter().filter_map(std::sync::Weak::upgrade).collect();
+            for other in live.iter().filter(|r| !Arc::ptr_eq(r, &recording)) {
+                other.caught_up();
+            }
+        }
+        recording.caught_up();
+        self.here = true;
+    }
+
+    /// Translates what was written just now, here ([`Self::here`]).
+    fn run_here(&mut self) {
+        let Some(recording) = &self.recording else { return };
+        let words = std::mem::take(&mut self.words);
+        recording.translate_one(words);
     }
 
     #[inline]
@@ -105,7 +177,9 @@ impl Front {
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
-        if self.words.len() >= CHUNK {
+        if self.here {
+            self.run_here();
+        } else if self.words.len() >= CHUNK {
             self.hand_over();
         }
     }
@@ -128,7 +202,9 @@ impl Front {
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
-        if self.words.len() >= CHUNK {
+        if self.here {
+            self.run_here();
+        } else if self.words.len() >= CHUNK {
             self.hand_over();
         }
     }
@@ -144,6 +220,7 @@ impl Front {
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push_back(words);
+            inner.handed += 1;
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
@@ -167,6 +244,7 @@ static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
+static LIVE: Mutex<Vec<std::sync::Weak<Recording>>> = Mutex::new(Vec::new());
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Since the last line of the log: streams handed over; calls translated and
@@ -209,6 +287,8 @@ struct Inner {
     /// A thread translates a chunk of it, or holds it ([`with_back_now`]):
     /// no other one may.
     translating: bool,
+    handed: u64,
+    translated: u64,
 }
 
 /// One request for each submitted group of thin recordings. The last
@@ -300,29 +380,58 @@ impl Recording {
                 inner.translating = true;
                 (chunk, inner.back as This)
             };
-            let began = std::time::Instant::now();
-            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
-            STATS[0].fetch_add(calls, Relaxed);
-            STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            self.translate_chunk(back, chunk, true);
+        }
+    }
+
+    /// Waits for the chunks handed over at the time of the call.
+    fn caught_up(&self) {
+        let mut inner = held(&self.inner);
+        let target = inner.handed;
+        while inner.translated < target {
+            inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn translate_one(&self, words: Vec<u64>) {
+        let back = {
             let mut inner = held(&self.inner);
-            inner.translating = false;
-            self.moved.notify_all();
-            inner.kept.push(chunk);
-            if closed {
-                inner.closed = true;
-                let kept = std::mem::take(&mut inner.kept);
-                // A translated submission's mark is available before the lane
-                // sees the last recording ready.
-                for round in inner.heap_rounds.drain(..) {
-                    round.closed();
-                }
-                self.done.store(true, Release);
-                self.moved.notify_all();
-                drop(inner);
-                give_back(kept);
-                STATS[2].fetch_add(1, Relaxed);
-                crate::queue::line_moved();
+            while inner.translating {
+                inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
             }
+            if inner.back == 0 {
+                inner.back = back_list(self.kind) as usize;
+            }
+            inner.translating = true;
+            inner.back as This
+        };
+        self.translate_chunk(back, words, false);
+    }
+
+    fn translate_chunk(&self, back: This, chunk: Vec<u64>, handed: bool) {
+        let began = std::time::Instant::now();
+        let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+        STATS[0].fetch_add(calls, Relaxed);
+        STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        let mut inner = held(&self.inner);
+        inner.translating = false;
+        inner.translated += u64::from(handed);
+        self.moved.notify_all();
+        inner.kept.push(chunk);
+        if closed {
+            inner.closed = true;
+            let kept = std::mem::take(&mut inner.kept);
+            // A translated submission's mark is available before the lane
+            // sees the last recording ready.
+            for round in inner.heap_rounds.drain(..) {
+                round.closed();
+            }
+            self.done.store(true, Release);
+            self.moved.notify_all();
+            drop(inner);
+            give_back(kept);
+            STATS[2].fetch_add(1, Relaxed);
+            crate::queue::line_moved();
         }
     }
 }
@@ -422,6 +531,7 @@ pub(crate) fn with_back_now<R>(this: This, f: impl FnOnce(This) -> R) -> Option<
         STATS[0].fetch_add(calls, Relaxed);
         inner = held(&recording.inner);
         inner.kept.push(chunk);
+        inner.translated += 1;
     }
     drop(inner);
     let out = f(back);
@@ -622,6 +732,7 @@ const RECORD: usize = size_of::<RtvRecord>().div_ceil(8);
 
 /// The title's [`set_pipeline`]: which pipeline the dispatches after it use.
 extern "system" fn set_pipeline_title(this: This, pipeline: This) {
+    front(this).bound(bakes(pipeline));
     set_pipeline(this, pipeline);
     front(this).pipeline = pipeline as usize;
 }

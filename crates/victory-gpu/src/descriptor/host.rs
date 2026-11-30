@@ -2127,6 +2127,15 @@ impl HostHeap {
         (TextureQueue::in_order(due, max), census)
     }
 
+    /// Whole indexed uploads recorded recently, whether or not due for a look yet.
+    pub(crate) fn texture_slots_uploaded_since(&self, frame: u64) -> Vec<(u32, u64)> {
+        let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        textures.slots.iter()
+            .filter(|(_, slot)| slot.checked.1 != 0 && slot.checked.4 >= frame)
+            .map(|(&index, slot)| (index, slot.write))
+            .collect()
+    }
+
     /// A number that changes when a slot is written or made due anew, and
     /// whether memory was noted since a pass last took the notes.
     pub(crate) fn texture_news(&self) -> (u64, bool) {
@@ -3394,7 +3403,19 @@ impl HostHeap {
         // VICTORY_RAW_TWIN_ALIGN=0 restores the old behaviour (twin at any offset), to bisect gray output.
         static ALIGN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let align = *ALIGN.get_or_init(|| std::env::var_os("VICTORY_RAW_TWIN_ALIGN").is_none_or(|v| v != "0"));
-        let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0 && (!align || offset % 16 == 0));
+        static BOUNDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let bounds = *BOUNDS.get_or_init(|| std::env::var_os("VICTORY_UP_RAW_TWIN_BOUNDS").is_some_and(|v| v == "1"));
+        let (begins, elements) = if bounds {
+            // The CBV size rounds up to 256 bytes. A raw SRV must stay in
+            // the buffer and, on native D3D12, start on a 16-byte boundary.
+            // SAFETY: a live buffer.
+            let width = unsafe { buffer.GetDesc() }.Width;
+            (crate::shadow::on_wine() || offset % 16 == 0,
+                (u64::from(desc.SizeInBytes).min(width.saturating_sub(offset)) / 4) as u32)
+        } else {
+            (!align || offset % 16 == 0, desc.SizeInBytes / 4)
+        };
+        let twin = self.twin(index).filter(|_| begins && elements > 0);
         if let Some(twin) = twin {
             let first = offset / 4;
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -3404,7 +3425,7 @@ impl HostHeap {
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_SRV {
                         FirstElement: first,
-                        NumElements: desc.SizeInBytes / 4,
+                        NumElements: elements,
                         StructureByteStride: 0,
                         Flags: D3D12_BUFFER_SRV_FLAG_RAW,
                     },

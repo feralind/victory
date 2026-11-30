@@ -68,6 +68,8 @@ pub(crate) struct Shader {
     #[cfg(windows)]
     pub(crate) probe: Option<crate::lightprobe::Role>,
     #[cfg(windows)]
+    pub(crate) bakes: bool,
+    #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
 
@@ -121,6 +123,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
+                #[cfg(windows)]
+                bakes: crate::list::thin::in_order() > 0 && [&b"PS_DecorationBlend_"[..], b"PS_BakeDecorations_"]
+                    .iter().any(|name| bytes.windows(name.len()).any(|window| window == *name)),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })
@@ -455,6 +460,13 @@ pub(crate) fn bound(this: This) {
     for shader in &p.shaders {
         tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
     }
+}
+
+/// Whether a title pipeline is for the decoration bake. The container
+/// names catch face bakes omitted by the original list of hashes.
+#[cfg(windows)]
+pub(crate) fn bake_pipeline(this: This, hashes: &[&str]) -> bool {
+    !this.is_null() && pipeline(this).shaders.iter().any(|shader| shader.bakes || hashes.contains(&shader.hash.as_str()))
 }
 
 /// The host pipeline of a title pipeline; `None` if one of its shaders does

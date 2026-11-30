@@ -41,5 +41,15 @@ fn main() {
         hash.update(&bytes);
     }
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", hash.finalize().to_hex());
+    let source = hash.finalize().to_hex();
+    println!("cargo:rustc-env=VICTORY_TRANSLATOR={source}");
+    // This port's only translator change is opt-in. Keep the previous
+    // source-keyed entries for this exact build while it is disabled.
+    // Any future translator change gets its own source key as usual.
+    let without_knee = match source.as_str() {
+        "407065defbc027a65c1d01af47a93a6d4a52d75c0c0a93cd0985b1e037cb7cc3" =>
+            "1227693d2a9d66bba87cb81281b9137b767e499b297a1f95a2c3eb03a055dfb4",
+        others => others,
+    };
+    println!("cargo:rustc-env=VICTORY_TRANSLATOR_WITHOUT_PARTICLE_KNEE={without_knee}");
 }

@@ -1186,6 +1186,15 @@ fn list_table(t: &mut [usize; hook::SLOTS]) {
         ID3D12GraphicsCommandList6_Vtbl.DispatchMesh = dispatch_mesh
     );
     let _ = list_rest(t);
+    if hook::bare_lists() {
+        set!(t, ID3D12GraphicsCommandList_Vtbl.ExecuteBundle = list_execute_bundle);
+    }
+}
+
+unsafe extern "system" fn list_execute_bundle(this: Ptr, bundle: Ptr) {
+    hook::note_call(hook::LIST, method!(ID3D12GraphicsCommandList_Vtbl.ExecuteBundle));
+    // SAFETY: a list with a shim and a closed bundle.
+    unsafe { hook::bare(&[bundle], || own!(this, ID3D12GraphicsCommandList_Vtbl.ExecuteBundle)(this, bundle)) }
 }
 
 fn list_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)] {
@@ -1918,7 +1927,14 @@ unsafe extern "system" fn copy_descriptors(
 unsafe extern "system" fn execute(this: Ptr, n: u32, lists: *const Ptr) {
     // SAFETY: `n` closed lists, as D3D12 asks; the state is the queue's.
     unsafe {
-        let go = || own!(this, ID3D12CommandQueue_Vtbl.ExecuteCommandLists)(this, n, lists);
+        let go = || {
+            if !hook::bare_lists() || lists.is_null() {
+                return own!(this, ID3D12CommandQueue_Vtbl.ExecuteCommandLists)(this, n, lists);
+            }
+            hook::bare(std::slice::from_raw_parts(lists, n as usize), || {
+                own!(this, ID3D12CommandQueue_Vtbl.ExecuteCommandLists)(this, n, lists)
+            })
+        };
         let Some(r) = recorder().filter(|_| !ours()) else {
             return go();
         };
