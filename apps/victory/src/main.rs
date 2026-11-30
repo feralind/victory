@@ -6,6 +6,8 @@
 mod census;
 mod fastmem;
 mod inspect;
+#[cfg(windows)]
+mod launcher;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -119,6 +121,8 @@ enum Command {
         /// one line each: hash, where it was found, why.
         #[arg(long)]
         list: Option<PathBuf>,
+        #[arg(long, hide = true)]
+        progress: bool,
     },
     /// Make the host pipelines of every pipeline the title ever created
     /// (runs with `VICTORY_PIPELINE_BOOK=1` write them down), so that the
@@ -142,6 +146,8 @@ enum Command {
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
+        #[arg(long, hide = true)]
+        progress: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -167,6 +173,13 @@ enum Command {
     /// docs/replay.md).
     #[cfg(all(windows, feature = "diagnostics"))]
     Replay(replay::Replay),
+    /// Open the Windows launcher or import a launch profile.
+    #[cfg(windows)]
+    Launcher {
+        /// Save settings from a SlaktarnPlay INI and exit.
+        #[arg(long, value_name = "INI")]
+        import: Option<PathBuf>,
+    },
     /// Show the resolved configuration and check it.
     Config,
 }
@@ -189,6 +202,10 @@ fn main() -> Result<()> {
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {
         return Ok(());
+    }
+    #[cfg(windows)]
+    if std::env::args_os().len() == 1 {
+        return launcher::run();
     }
     let cli = Cli::parse();
     match cli.command {
@@ -230,9 +247,9 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs, wave)
         }
-        Command::Shaders { paths, jobs, list } => translate::precompile(paths, jobs, list),
+        Command::Shaders { paths, jobs, list, progress } => translate::precompile(paths, jobs, list, progress),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, these, progress } => warm::run(jobs, limit, again, used, these, progress),
         Command::Run {
             exe,
             unimplemented,
@@ -246,6 +263,11 @@ fn main() -> Result<()> {
         }
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
+        #[cfg(windows)]
+        Command::Launcher { import } => match import {
+            Some(path) => launcher::import(&path),
+            None => launcher::run(),
+        },
         Command::Config => show_config(),
     }
 }

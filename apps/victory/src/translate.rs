@@ -408,7 +408,7 @@ pub fn run(
 }
 
 /// Every shader found into the cache runs translate from.
-pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf>) -> Result<()> {
+pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf>, progress: bool) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let paths = crate::default_paths(paths)?;
@@ -419,6 +419,18 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
     let done = AtomicUsize::new(0);
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
     let lines = Mutex::new(Vec::<String>::new());
+    let files_total = if progress {
+        paths.iter().flat_map(walkdir::WalkDir::new)
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_file() && e.metadata().is_ok_and(|m| m.len() <= MAX_FILE))
+            .count()
+    } else {
+        0
+    };
+    let mut files_done = 0;
+    if progress {
+        println!("PROGRESS shaders 0 {files_total} 0 0");
+    }
     let mut scan = FileScan::new(MAX_FILE, false);
     for root in &paths {
         for (path, data) in scan.files(root) {
@@ -437,7 +449,11 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
                                 Ok(_) => {
                                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                                     if n.is_multiple_of(1000) {
-                                        println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
+                                        if progress {
+                                            println!("PROGRESS shaders {files_done} {files_total} {n} {}", started.elapsed().as_secs());
+                                        } else {
+                                            println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
+                                        }
                                     }
                                 }
                                 Err(why) => {
@@ -454,6 +470,10 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
                     });
                 }
             });
+            files_done += 1;
+            if progress {
+                println!("PROGRESS shaders {files_done} {files_total} {} {}", done.load(Ordering::Relaxed), started.elapsed().as_secs());
+            }
         }
     }
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());

@@ -220,14 +220,23 @@ fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
 /// ends.
 fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
     let bytes = std::fs::read(dir.join(PIPELINES)).unwrap_or_default();
-    let (mut at, mut n) = (0, 0);
-    while let Some(head) = bytes.get(at..at + 4) {
-        let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
-        let Some(entry) = bytes.get(at + 4..at + 4 + size) else { break };
+    let mut end = 0;
+    for (n, (offset, entry)) in pipeline_records(&bytes).enumerate() {
         f(n, entry);
-        (at, n) = (at + 4 + size, n + 1);
+        end = offset;
     }
-    at as u64
+    end as u64
+}
+
+fn pipeline_records(bytes: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let head = bytes.get(at..at + 4)?.first_chunk::<4>()?;
+        let size = u32::from_le_bytes(*head) as usize;
+        let entry = bytes.get(at + 4..at + 4 + size)?;
+        at += 4 + size;
+        Some((at, entry))
+    })
 }
 
 /// How many pipelines are known in `dir`.
@@ -244,6 +253,104 @@ pub fn keys(dir: &Path) -> Vec<String> {
         all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
     });
     all
+}
+
+/// Seeds a fresh build with previously used title inputs for offline warming.
+/// The book contains the game's pipeline descriptions and raw shader containers.
+pub fn carry_used(sources: &[PathBuf], dest: &Path) -> std::io::Result<usize> {
+    use std::collections::BTreeSet;
+    use std::fs::File;
+    use std::io::BufWriter;
+
+    let mut used = BTreeSet::new();
+    for source in sources {
+        let list = source.join(super::library::EARLY_FILE);
+        if ordinary_file(&list)? {
+            used.extend(std::fs::read_to_string(list)?.lines().filter_map(parse_key));
+        }
+    }
+
+    let mut entries = HashSet::new();
+    let mut wanted = HashSet::new();
+    let mut book = BufWriter::new(File::create(dest.join(PIPELINES))?);
+    for source in sources {
+        let path = source.join(PIPELINES);
+        if !ordinary_file(&path)? {
+            continue;
+        }
+        let bytes = std::fs::read(path)?;
+        for (_, entry) in pipeline_records(&bytes) {
+            let Some(key) = entry.first_chunk::<16>() else { continue };
+            let Some(count) = entry.get(16) else { continue };
+            let Some(refs) = entry.get(17..17 + usize::from(*count) * 33) else { continue };
+            if !used.contains(key) || !entries.insert(*key) {
+                continue;
+            }
+            wanted.extend(refs.chunks_exact(33).filter_map(|reference| reference[1..].first_chunk::<32>().copied()));
+            book.write_all(&(entry.len() as u32).to_le_bytes())?;
+            book.write_all(entry)?;
+        }
+    }
+    book.flush()?;
+
+    let mut shaders = BufWriter::new(File::create(dest.join(SHADERS))?);
+    for source in sources {
+        if wanted.is_empty() {
+            break;
+        }
+        let path = source.join(SHADERS);
+        if !ordinary_file(&path)? {
+            continue;
+        }
+        let mut records = Vec::new();
+        walk_shaders(source, |stage, hash, at, size| {
+            if wanted.remove(&hash) {
+                records.push((stage, hash, at, size));
+            }
+        });
+        let mut original = std::io::BufReader::new(File::open(path)?);
+        for (stage, hash, at, size) in records {
+            original.seek(SeekFrom::Start(at))?;
+            shaders.write_all(&[stage])?;
+            shaders.write_all(&hash)?;
+            shaders.write_all(&size.to_le_bytes())?;
+            if std::io::copy(&mut (&mut original).take(u64::from(size)), &mut shaders)? != u64::from(size) {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+    }
+    shaders.flush()?;
+
+    let mut list = BufWriter::new(File::create(dest.join(super::library::EARLY_FILE))?);
+    for key in &used {
+        for byte in key {
+            write!(list, "{byte:02x}")?;
+        }
+        writeln!(list)?;
+    }
+    list.flush()?;
+    Ok(used.len())
+}
+
+fn parse_key(line: &str) -> Option<[u8; 16]> {
+    let mut id = [0; 16];
+    if line.len() != id.len() * 2 {
+        return None;
+    }
+    for (i, byte) in id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(line.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(id)
+}
+
+fn ordinary_file(path: &Path) -> std::io::Result<bool> {
+    use std::os::windows::fs::MetadataExt;
+    const REPARSE_POINT: u32 = 0x400;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.is_file() && meta.file_attributes() & REPARSE_POINT == 0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the

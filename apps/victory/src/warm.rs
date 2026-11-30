@@ -34,13 +34,13 @@ fn folder() -> Result<PathBuf> {
     Ok(shaders.with_file_name("pipelines"))
 }
 
-pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
+pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>, progress: bool) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
         return make(&dir, &these);
     }
     known::use_translations(dir.with_file_name("shaders"));
-    warm(&dir, &known::fingerprint(), jobs, limit, again, used, start_worker)
+    warm(&dir, &known::fingerprint(), jobs, limit, again, used, progress, start_worker)
 }
 
 fn warm(
@@ -50,6 +50,7 @@ fn warm(
     limit: Option<usize>,
     again: bool,
     used: bool,
+    progress: bool,
     start_worker: impl Fn(&[usize], &std::fs::File) -> Result<Child> + Sync,
 ) -> Result<()> {
     let began = Instant::now();
@@ -108,6 +109,9 @@ fn warm(
     if prepare_empty_cache() && keys.is_empty() {
         println!("no pipelines recorded yet: play once, then Prepare again");
     }
+    if progress {
+        println!("PROGRESS warm 0 {} 0 0 0", all.len());
+    }
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
@@ -135,6 +139,10 @@ fn warm(
                 state.1 += 1;
             }
             let count = state.0.len();
+            if progress && count.is_multiple_of(32) {
+                let compiled = count - state.1;
+                println!("PROGRESS warm {} {} 0 {compiled} {}", count + state.2, all.len(), began.elapsed().as_secs());
+            }
             if count.is_multiple_of(1000) {
                 println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
             }
@@ -149,6 +157,9 @@ fn warm(
         },
     )?;
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
+    if progress {
+        println!("PROGRESS warm {} {} 0 {} {}", times.len() + crashed, all.len(), times.len() - refused, began.elapsed().as_secs());
+    }
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
     println!(
@@ -384,14 +395,14 @@ mod tests {
         // Both keys refuse at first. A second refusal of key 0 must still
         // give key 1 its turn, and once key 1 succeeds only key 0 remains.
         for (key, made) in [(0, 0), (1, 0), (0, 0), (1, 1), (0, 1)] {
-            warm(dir, "fp", Some(1), Some(1), false, true, |batch, _log| {
+            warm(dir, "fp", Some(1), Some(1), false, true, false, |batch, _log| {
                 assert_eq!(batch, [key]);
                 fake_child(&format!("echo made {key} 1 {made}"), Stdio::piped())
             })?;
         }
         let records = std::fs::read_to_string(dir.join("warm-done.txt"))?;
         assert_eq!(records.lines().filter(|l| l.starts_with("fp made ")).count(), 2);
-        warm(dir, "fp", Some(1), None, false, true, |_, _| panic!("both used pipelines were made"))
+        warm(dir, "fp", Some(1), None, false, true, false, |_, _| panic!("both used pipelines were made"))
     }
 
     #[test]
