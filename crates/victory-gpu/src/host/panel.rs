@@ -50,6 +50,20 @@ fn shown() -> &'static AtomicBool {
     SHOWN.get_or_init(|| AtomicBool::new(asked()))
 }
 
+static KEYS: std::sync::Mutex<Option<&str>> = std::sync::Mutex::new(None);
+
+/// The key layout in use (keyboard and mouse play), for the panel's last line.
+pub fn panel_keys(layout: &'static str) {
+    *KEYS.lock().unwrap_or_else(|e| e.into_inner()) = Some(layout);
+}
+
+/// The last line with the key layout in place of the PC's memory, which a
+/// row above has too; the build stays.
+fn with_keys(last: &str, layout: &str) -> String {
+    let build = last.split_once(" - ").map_or(last, |(_, build)| build);
+    format!("KEYS {layout} - {build}").chars().take(COLUMNS as usize).collect()
+}
+
 /// F3 was pressed since the last call, with one of our windows in front.
 fn pressed() -> bool {
     static DOWN: AtomicBool = AtomicBool::new(false);
@@ -129,6 +143,11 @@ const fn dots() -> (u32, u32) {
 /// The box's size in pixels, a dot being `scale` of them each way.
 const fn size(scale: u32) -> (u32, u32) {
     (dots().0 * scale, dots().1 * scale)
+}
+
+/// The area occupied by the panel when visible.
+pub(super) fn taken(height: u32) -> (u32, u32) {
+    if shown().load(Ordering::Relaxed) { size(scale(height)) } else { (0, 0) }
 }
 
 /// Pixels to a dot for a picture that high: a 720-line screenshot of it
@@ -432,7 +451,9 @@ fn text(c: &[f64; COUNTERS], ms: f64, rates: (f64, f64, f64), busy: f64, host: &
         pair("VRAM", format!("{:.1} / {:.1} GB", gb(used), gb(budget))),
         Row::Rule,
     ];
-    rows.extend(pc(host).iter().cloned().map(Row::Note));
+    let [processor, card, last] = pc(host);
+    let last = KEYS.lock().unwrap_or_else(|e| e.into_inner()).map_or_else(|| last.clone(), |layout| with_keys(last, layout));
+    rows.extend([processor.clone(), card.clone(), last].map(Row::Note));
     rows
 }
 

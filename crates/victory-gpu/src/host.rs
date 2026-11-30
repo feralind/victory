@@ -4431,6 +4431,10 @@ pub(crate) mod fill_trace;
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
+#[cfg(feature = "diagnostics")]
+pub use panel::panel_keys;
+mod dots;
+pub(crate) mod guide;
 mod place;
 pub(crate) mod rec;
 mod send;
@@ -10875,6 +10879,7 @@ struct Presenter {
     composer: Option<crate::compose::Composer>,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
+    guide: guide::Boxes,
     /// AMD frame generation, when on: `swap_chain` is then its proxy
     /// (`crate::framegen`).
     #[cfg(feature = "diagnostics")]
@@ -11679,6 +11684,7 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, (width, height), format);
+            p.guide.draw(self, copy, &back, (width, height), format);
             // This is the real swap-chain back buffer after compositing and
             // the optional panel, before the proxy inserts generated frames.
             let marked = mark.and_then(|_| {
@@ -11806,6 +11812,16 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
+        self.presenter_on(hwnd, width, height, format)
+    }
+
+    fn presenter_on(
+        &self,
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) -> windows::core::Result<Presenter> {
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
@@ -11862,6 +11878,7 @@ impl Host {
                 composer: None,
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
+                guide: guide::Boxes::default(),
                 #[cfg(feature = "diagnostics")]
                 framegen,
             })

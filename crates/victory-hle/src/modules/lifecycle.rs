@@ -261,6 +261,12 @@ fn hook(hwnd: HWND) {
     }
 }
 
+/// Whether the title made the window (and not the system, for a message).
+pub(crate) fn is_title_window(hwnd: HWND) -> bool {
+    // SAFETY: plain query.
+    !unsafe { wm::GetPropW(hwnd, TITLE_PROC) }.is_null()
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -281,6 +287,14 @@ extern "system" fn window_proc(
     // menu. The mouse still opens it from the title bar.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
+    }
+    // F1 shows the key guide (it looks at the key itself).
+    if matches!(message, wm::WM_KEYDOWN | wm::WM_KEYUP) && super::gameinput::takes_key(wparam) {
+        return 0;
+    }
+    // The wheel, for keyboard and mouse play (the title reads no mouse).
+    if message == wm::WM_MOUSEWHEEL {
+        super::gameinput::wheel_moved((wparam >> 16) as u16 as i16);
     }
     // Auto-hide the Windows cursor inside the game window's client area while
     // mouse-look lock (`~` / `F2`) is active, and restore it immediately
@@ -618,6 +632,58 @@ mod tests {
             assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "after");
             assert!(!wm::GetPropW(hwnd, TITLE_PROC).is_null());
             wm::DestroyWindow(hwnd);
+        }
+    }
+
+    /// Stands in for a title's procedure that would show its own cursor.
+    extern "system" fn shows_a_cursor(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if matches!(message, wm::WM_SETCURSOR | wm::WM_KEYDOWN | wm::WM_KEYUP) {
+            return 77;
+        }
+        // SAFETY: the system's default procedure, called as the system would.
+        unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+
+    #[test]
+    fn the_cursor_is_hidden_over_the_picture_only_while_the_mouse_is_held() {
+        let null = std::ptr::null_mut();
+        let class = w!("STATIC");
+        let hwnd = CreateWindowExW(0, class, class, 0, 0, 0, 10, 10, null, null, null, std::ptr::null());
+        assert!(!hwnd.is_null() && is_title_window(hwnd));
+        // SAFETY: our own window, never shown, owned by this thread; the
+        // original procedure is put back before it is destroyed.
+        unsafe {
+            let title = wm::GetPropW(hwnd, TITLE_PROC);
+            wm::SetPropW(hwnd, TITLE_PROC, shows_a_cursor as *const () as *mut c_void);
+            let set = |place: u32| wm::SendMessageW(hwnd, wm::WM_SETCURSOR, hwnd as usize, place as isize);
+            assert_eq!(set(wm::HTCLIENT), 77);
+            // F1 is the title's without keyboard and mouse play only.
+            let key = |message: u32, key: usize| wm::SendMessageW(hwnd, message, key, 0);
+            for playing in [false, true] {
+                crate::modules::gameinput::PLAYING.set(playing);
+                let f1 = if playing { 0 } else { 77 };
+                assert_eq!((key(wm::WM_KEYDOWN, 0x70), key(wm::WM_KEYUP, 0x70)), (f1, f1));
+                assert_eq!((key(wm::WM_KEYDOWN, 0x72), key(wm::WM_KEYUP, 0x57)), (77, 77));
+            }
+            crate::modules::gameinput::PLAYING.set(false);
+            crate::modules::gameinput::set_cursor_locked(true);
+            assert_eq!(set(wm::HTCLIENT), 1, "hidden");
+            assert!(wm::GetCursor().is_null());
+            assert_eq!(set(wm::HTCLOSE), 77, "not over the frame");
+            crate::modules::gameinput::set_cursor_locked(false);
+            assert_eq!(set(wm::HTCLIENT), 77, "back");
+            assert!(!wm::GetCursor().is_null());
+            wm::SetPropW(hwnd, TITLE_PROC, title);
+            wm::DestroyWindow(hwnd);
+            // A window the title did not make: a message, say.
+            let other = wm::CreateWindowExW(0, class, class, 0, 0, 0, 10, 10, null, null, null, std::ptr::null());
+            assert!(!other.is_null() && !is_title_window(other));
+            wm::DestroyWindow(other);
         }
     }
 

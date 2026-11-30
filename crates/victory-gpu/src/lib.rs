@@ -150,6 +150,52 @@ mod vram_budget;
 
 #[cfg(windows)]
 pub use host::{borderless_fullscreen, borderless_monitor_rect, on_failure};
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use host::panel_keys;
+
+/// Gives the key guide its text: a box in the lower right corner of what is
+/// shown, over the title's picture. F1 shows and hides it while one of our
+/// windows has the focus; it starts hidden. With `VICTORY_KEY_GUIDE=1` it is
+/// shown for the first 15 s of rows, and `title` alone for 4 s after each
+/// change of it; `always` shows it until F1 hides it. [`key_guide_notice`]
+/// shows `title` alone whatever it says, but for `0`.
+///
+/// `title` names the layout ("Keyboard and mouse, on foot"). A row is the
+/// pad's button ("RB"), the key ("Q") and what it does; the first 24 are
+/// shown, with a "..." line if there are more. Letters are shown as capitals,
+/// and texts too long for their column (12, 18 and 36 letters) are cut. No
+/// rows: nothing is shown.
+///
+/// Any thread may call it at any time, as often as it likes: the same text
+/// again is compared and no more, other text is copied and shown within a
+/// tenth of a second. It never waits for the card or for a frame. Before the
+/// first call with rows nothing of the guide runs. The key is only looked at
+/// here; `victory-hle` keeps it from the title. (Does nothing on other systems than Windows.)
+pub fn key_guide(title: &str, rows: &[(String, String, String)]) {
+    #[cfg(windows)]
+    host::guide::key_guide(title, rows);
+    #[cfg(not(windows))]
+    let _ = (title, rows);
+}
+
+/// Shows the key guide's title alone for 4 s, for a change nobody may miss (the
+/// keys do something else now), unless the whole guide is shown or
+/// `VICTORY_KEY_GUIDE` is `0`. Any thread, as [`key_guide`].
+pub fn key_guide_notice() {
+    #[cfg(windows)]
+    host::guide::notice();
+}
+
+/// The whole guide is shown for a menu of the caller's, or no longer. From the
+/// first call on F1 is the caller's alone. Any thread, as [`key_guide`].
+pub fn key_guide_menu(open: bool) {
+    #[cfg(windows)]
+    host::guide::menu(open);
+    #[cfg(not(windows))]
+    let _ = open;
+}
+
 #[cfg(windows)]
 pub use host::fill_trace::xmem_allocated as fill_trace_xmem_allocated;
 
