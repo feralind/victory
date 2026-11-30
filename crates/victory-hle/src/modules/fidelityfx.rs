@@ -47,6 +47,9 @@ const DISPATCH_UPSCALE: u64 = 0x1_0001;
 const CONSOLE_BACKEND: u64 = 0x100_0002;
 const HOST_BACKEND: u64 = 2;
 const GET_VERSIONS: u64 = 4;
+/// `FFX_API_DESC_TYPE_OVERRIDE_VERSION` (SDK 2.x `ffx_api.h`): a create chain
+/// with it makes that version of the upscaler, not the DLL's newest.
+const OVERRIDE_VERSION: u64 = 5;
 const GET_PROVIDER_VERSION: u64 = 6;
 const MEMORY_USAGE_WITH_DEVICE: u64 = 0x1_0009;
 
@@ -129,6 +132,35 @@ struct ProviderVersion {
     name: *const c_char,
 }
 
+/// `ffxOverrideVersion`: the version to make, by an id the versions query
+/// gave.
+#[repr(C)]
+struct OverrideVersion {
+    header: Header,
+    id: u64,
+}
+
+const _: () = assert!(size_of::<OverrideVersion>() == 0x18);
+
+/// With no explicit version, an older adapter uses FSR 3.1. On RX 9000
+/// or with an unknown adapter, let the DLL choose as before.
+fn wanted_version(configured: Option<&str>, fsr4_supported: Option<bool>) -> Option<&str> {
+    configured
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or((fsr4_supported == Some(false)).then_some("3"))
+}
+
+/// Of the versions the DLL offers (ids and names, as it lists them, newest
+/// first; the DLL marks its default with " *"), the first that is `wanted`
+/// or begins with `wanted` and a dot.
+fn pick_version<'a>(offered: &'a [(u64, String)], wanted: &str) -> Option<&'a (u64, String)> {
+    offered.iter().find(|(_, name)| {
+        let name = name.trim_end_matches('*').trim();
+        name == wanted || name.strip_prefix(wanted).is_some_and(|rest| rest.starts_with('.'))
+    })
+}
+
 type Create = unsafe extern "C" fn(*mut *mut c_void, *mut Header, *const c_void) -> u32;
 type Destroy = unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> u32;
 /// Configure, query and dispatch.
@@ -141,6 +173,9 @@ struct Host {
     query: Call,
     dispatch: Call,
     device: ID3D12Device,
+    /// The version every context is made with ([`wanted_version`]), if the
+    /// DLL offers it.
+    version: Option<(u64, String)>,
 }
 
 // SAFETY: D3D12 devices are free-threaded; the rest is code.
@@ -233,15 +268,27 @@ fn load(dir: &Path) -> Result<(Host, String), String> {
             query: std::mem::transmute::<*const c_void, Call>(find(c"ffxQuery")?),
             dispatch: std::mem::transmute::<*const c_void, Call>(find(c"ffxDispatch")?),
             device,
+            version: None,
         }
     };
-    let versions = versions(&host)?;
-    Ok((host, versions))
+    let mut host = host;
+    let configured = std::env::var("VICTORY_FSR_VERSION").ok();
+    let wanted = wanted_version(configured.as_deref(), victory_gpu::external::host_fsr4_supported(&host.device));
+    let offered = versions(&host, wanted.is_some())?;
+    if let Some(wanted) = wanted {
+        host.version = pick_version(&offered, wanted).cloned();
+        match &host.version {
+            Some((id, name)) => tracing::info!(wanted, name, id = format_args!("{id:#x}"), "FidelityFX: the upscaler version made"),
+            None => tracing::warn!(wanted, "FidelityFX: the DLL does not offer the upscaler version asked for (VICTORY_FSR_VERSION); its newest is made"),
+        }
+    }
+    let names: Vec<&str> = offered.iter().map(|(_, n)| n.as_str()).collect();
+    Ok((host, names.join(", ")))
 }
 
-/// The upscaler versions the host DLL offers for the host GPU, by name; an
-/// error if none.
-fn versions(host: &Host) -> Result<String, String> {
+/// The upscaler versions the host DLL offers for the host GPU, ids and
+/// names, as it lists them; an error if none.
+fn versions(host: &Host, with_ids: bool) -> Result<Vec<(u64, String)>, String> {
     let mut count = 0u64;
     let mut query = GetVersions {
         header: Header {
@@ -262,16 +309,28 @@ fn versions(host: &Host) -> Result<String, String> {
         ));
     }
     let mut names = vec![null::<c_char>(); count as usize];
+    let mut ids = vec![0u64; count as usize];
     query.names = names.as_mut_ptr();
-    // SAFETY: as above, with room for `count` names.
+    if with_ids {
+        query.ids = ids.as_mut_ptr();
+    }
+    // SAFETY: as above, with room for `count` ids and names.
     unsafe { (host.query)(null_mut(), &mut query.header) };
-    Ok(names
+    Ok(ids
         .iter()
-        .filter(|n| !n.is_null())
+        .zip(&names)
+        .filter(|(_, n)| !n.is_null())
         // SAFETY: NUL-terminated names the DLL keeps.
-        .map(|&n| unsafe { CStr::from_ptr(n) }.to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join(", "))
+        .map(|(&id, &n)| (id, unsafe { CStr::from_ptr(n) }.to_string_lossy().into_owned()))
+        .collect())
+}
+
+/// Puts `asked`, version `id`, right after our backend in a create chain.
+fn chain_version(backend: &mut Backend, asked: &mut OverrideVersion, id: u64) {
+    asked.id = id;
+    asked.header.kind = OVERRIDE_VERSION;
+    asked.header.next = backend.header.next;
+    backend.header.next = &raw mut asked.header;
 }
 
 /// Puts the host backend after the title's upscaler description, in place
@@ -338,6 +397,17 @@ extern "C" fn ffxCreateContext(
         device: host.device.as_raw(),
     };
     link(&mut upscale, &mut backend);
+    // The version asked for, after our backend ([`wanted_version`]).
+    let mut version_asked = OverrideVersion {
+        header: Header {
+            kind: OVERRIDE_VERSION,
+            next: null_mut(),
+        },
+        id: 0,
+    };
+    if let Some((id, _)) = &host.version {
+        chain_version(&mut backend, &mut version_asked, *id);
+    }
     // SAFETY: a PC chain; the title's later descriptions live for the call.
     let code = unsafe { (host.create)(context, &mut upscale.header, memory) };
     if code != OK {
@@ -486,7 +556,8 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         let code = victory_gpu::external::record(list, |host_list| {
             dispatch.list = host_list.as_raw();
             // SAFETY: the PC dispatch on host objects; the context is the host's.
-            unsafe { (host.dispatch)(context, &raw mut dispatch.header) }
+            // The host reads the entire descriptor through the header pointer.
+            unsafe { (host.dispatch)(context, std::ptr::from_mut(&mut dispatch).cast()) }
         })
         .unwrap_or(PARAMETER);
         #[cfg(feature = "diagnostics")]
@@ -586,6 +657,50 @@ mod tests {
         };
         link(&mut upscale, &mut backend);
         assert_eq!(backend.header.next, &raw mut version);
+    }
+
+    #[test]
+    fn older_cards_default_to_fsr_three_and_rdna4_keeps_the_dll_default() {
+        assert_eq!(wanted_version(None, Some(false)), Some("3"));
+        assert_eq!(wanted_version(None, Some(true)), None);
+        assert_eq!(wanted_version(None, None), None);
+        assert_eq!(wanted_version(Some(" 3.1.6 "), Some(true)), Some("3.1.6"));
+        assert_eq!(wanted_version(Some("4"), Some(false)), Some("4"));
+    }
+
+    /// The versions the SDK 2.4 DLL offered on an RX 6950 XT (issue 7): FSR 3
+    /// is picked by its name, not the newest the DLL makes by default.
+    #[test]
+    fn the_version_asked_for_is_picked_by_its_name() {
+        let offered = vec![(41, "4.1.1 *".to_string()), (316, "3.1.6".to_string()), (234, "2.3.4".to_string())];
+        assert_eq!(pick_version(&offered, "3").map(|v| v.0), Some(316));
+        assert_eq!(pick_version(&offered, "4").map(|v| v.0), Some(41));
+        assert_eq!(pick_version(&offered, "3.1").map(|v| v.0), Some(316));
+        assert_eq!(pick_version(&offered, "3.1.6").map(|v| v.0), Some(316));
+        assert_eq!(pick_version(&offered, "4.1.1").map(|v| v.0), Some(41));
+        assert_eq!(pick_version(&offered, "5"), None);
+        // "3" is not "31.0", nor "3" a part of "3.1" asked for.
+        assert_eq!(pick_version(&[(310, "31.0".to_string())], "3"), None);
+        assert_eq!(pick_version(&[(3, "3".to_string())], "3.1"), None);
+    }
+
+    /// The version asked for goes right after our backend, before what the
+    /// title's chain has after it.
+    #[test]
+    fn the_version_asked_for_follows_the_backend() {
+        let mut rest = header(0x1_000b, null_mut());
+        let mut backend = Backend {
+            header: header(HOST_BACKEND, &raw mut rest),
+            device: null_mut(),
+        };
+        let mut asked = OverrideVersion {
+            header: header(0, null_mut()),
+            id: 0,
+        };
+        chain_version(&mut backend, &mut asked, 316);
+        assert_eq!(backend.header.next, &raw mut asked.header);
+        assert_eq!((asked.header.kind, asked.id), (OVERRIDE_VERSION, 316));
+        assert_eq!(asked.header.next, &raw mut rest);
     }
 
     /// Without the PC build the title's own DLL serves its imports.

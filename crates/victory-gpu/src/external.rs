@@ -36,6 +36,22 @@ pub(crate) fn upscaler() -> Option<(String, f64)> {
     UPSCALER.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Whether the device is on an RX 9000-series adapter, if DXGI can identify it.
+pub fn host_fsr4_supported(device: &ID3D12Device) -> Option<bool> {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+    };
+
+    // SAFETY: plain DXGI queries for the adapter backing a live device.
+    let desc = unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
+            .and_then(|adapter| adapter.GetDesc1())
+            .ok()?
+    };
+    Some(desc.VendorId == 0x1002 && (0x7550..=0x75ff).contains(&desc.DeviceId))
+}
+
 /// The host D3D12 device, created on first use; `None` without a host GPU.
 pub fn host_device() -> Option<ID3D12Device> {
     crate::host::host().map(|h| h.device.clone())
