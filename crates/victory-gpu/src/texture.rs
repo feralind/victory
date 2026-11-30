@@ -795,6 +795,28 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Digest(pub(crate) u128);
 
+/// Revisit an upload when a bake could run ahead of the list that holds it.
+pub(crate) fn retry_indexed_uploads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UP_TEXTURE_UNSENT").is_some_and(|v| v == "1"))
+}
+
+pub(crate) fn unsent(list: &HostList, resource: This, first: u32, baking: bool) -> bool {
+    let first = if crate::resource::held_only() { first } else { 0 };
+    let key = 1 << 63 | (resource as usize) << 4 | first as usize & 15;
+    if list.used(key) || host_wrote(resource as usize) || crate::resource::alias_of(resource).is_some() {
+        return false;
+    }
+    let Some(copy) = crate::resource::made_copy(resource).filter(|copy| copy.tiled.is_none() && copy.flags() & 7 == 0) else {
+        return false;
+    };
+    let pending = copy.uploads.waiting() || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+    pending && (baking || !is_staged(resource))
+        && crate::resource::texture_memory(resource)
+            .and_then(|(_, desc)| crate::resource::texture_layout(&desc))
+            .is_some_and(|layout| !layout.planes[0].layout.desc.swizzle.xor())
+}
+
 /// [`upload`] of the levels from `first` on, the ones a view shows: of a
 /// texture the title placed there may be no memory of the larger ones, and
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
@@ -872,12 +894,58 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // title memory changes (including 3-buffer Bink video rings) and eliminates
     // the race with `VICTORY_JOIN_PARTS` / `VICTORY_THIN`.
     let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
+    let number = retry_indexed_uploads().then(|| copy.uploads.recorded(staging.first));
     list.defer_texture(PreludeUpload {
+        number,
         staging,
         copy,
         resource: resource as usize,
         on_demand,
     });
+}
+
+/// The uploads into a host copy that were recorded and that no submission has
+/// brought yet. One in a list that is never submitted stays here until another
+/// of those levels is submitted.
+#[derive(Default)]
+pub(crate) struct Uploads(Mutex<Recorded>);
+
+#[derive(Default)]
+struct Recorded {
+    /// The number of the last one recorded.
+    last: u64,
+    /// Those not submitted: the number and the first level (one for each).
+    waiting: Vec<(u64, u32)>,
+}
+
+impl Uploads {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Recorded> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// One of the levels from `first` on is recorded: its number.
+    fn recorded(&self, first: u32) -> u64 {
+        let mut r = self.lock();
+        r.last += 1;
+        let number = r.last;
+        // (What brings this one brings those of the same or fewer levels.)
+        r.waiting.retain(|w| w.1 < first);
+        r.waiting.push((number, first));
+        number
+    }
+
+    /// That one is submitted: its bytes are read now, so it brings what those
+    /// recorded before it would, of the levels it has.
+    fn sent(&self, number: u64, first: u32) {
+        let mut r = self.lock();
+        r.waiting.retain(|w| w.0 > number || w.1 < first);
+    }
+
+    /// One waits to be submitted.
+    fn waiting(&self) -> bool {
+        !self.lock().waiting.is_empty()
+    }
+
 }
 
 /// Pure claim helper for [`PreludeUpload::finish_refresh`]: returns
@@ -898,6 +966,7 @@ fn claim_upload(
 /// before deciding whether `HostList::prelude` must record `CopyTextureRegion`.
 #[derive(Clone)]
 pub(crate) struct PreludeUpload {
+    number: Option<u64>,
     pub(crate) staging: Arc<Staging>,
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     resource: usize,
@@ -915,6 +984,9 @@ impl PreludeUpload {
     /// list's prelude must record `CopyTextureRegion` into `self.copy.texture`.
     pub(crate) fn finish_refresh(&self) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
+        if let Some(number) = self.number {
+            self.copy.uploads.sent(number, self.staging.first);
+        }
         let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);

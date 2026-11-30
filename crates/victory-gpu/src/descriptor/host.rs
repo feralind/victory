@@ -2127,6 +2127,15 @@ impl HostHeap {
         (TextureQueue::in_order(due, max), census)
     }
 
+    /// Whole indexed uploads recorded recently, whether or not due for a look yet.
+    pub(crate) fn texture_slots_uploaded_since(&self, frame: u64) -> Vec<(u32, u64)> {
+        let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        textures.slots.iter()
+            .filter(|(_, slot)| slot.checked.1 != 0 && slot.checked.4 >= frame)
+            .map(|(&index, slot)| (index, slot.write))
+            .collect()
+    }
+
     /// A number that changes when a slot is written or made due anew, and
     /// whether memory was noted since a pass last took the notes.
     pub(crate) fn texture_news(&self) -> (u64, bool) {
