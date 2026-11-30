@@ -1672,7 +1672,22 @@ pub(crate) fn compile(
                     errors.GetBufferSize(),
                 )
             };
-            tracing::warn!("a shader of ours: {}", String::from_utf8_lossy(text));
+            let text = String::from_utf8_lossy(text);
+            tracing::warn!("a shader of ours: {text}");
+            if text.contains("X3506")
+                && std::env::var_os("VICTORY_UP_COMPILER_DIAGNOSTIC").is_some_and(|v| v == "1")
+            {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::error!(
+                        "the d3dcompiler_47.dll beside the program is too old for shader model 5.1, which every \
+                         shader of ours is (the 6.3.9600 build many games ship): put the one of a Windows 10 or 11 \
+                         SDK there (file version 10.0.x). Without it the indirect-argument clamp is missing, every \
+                         indirect draw is dropped and the world draws black under the interface (issue 9 of the \
+                         public repository)"
+                    )
+                });
+            }
         }
         return Err(e);
     }
