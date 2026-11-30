@@ -1,7 +1,6 @@
 # Keyboard and mouse
 
-The title knows game pads only. With `VICTORY_KBM=1` (in the launcher: Controls, on by
-default) the keyboard and the mouse are that pad. A connected controller works as before.
+The title knows game pads only. With `VICTORY_KBM=1` (off unless enabled) the keyboard and the mouse are that pad. A connected controller works as before.
 The old name `VICTORY_KBM_PC=1` turns the same thing on when `VICTORY_KBM` is not set.
 With `VICTORY_KBM=0` the plain stand-in keys of `README-fxceless.md` are in use.
 
@@ -52,7 +51,7 @@ and `Caps Lock` changes it by hand when that was wrong (no vehicle near, a cutsc
 puts the player into one). `F` pressed while the mouse is free (a menu) changes no layout,
 unless the mouse was never held since the start. At each change the layout's name is shown
 for 4 s in the lower right corner (not with `VICTORY_KEY_GUIDE=0`). `Caps Lock` does nothing else then. The log says `key layout`
-at each change; in diagnostics builds the on-screen panel (F3) shows it on its last line.
+at each change; the on-screen panel (F3) shows it on its last line.
 
 ## The settings menu
 

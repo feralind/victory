@@ -151,7 +151,7 @@ mod vram_budget;
 #[cfg(windows)]
 pub use host::{borderless_fullscreen, borderless_monitor_rect, on_failure};
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub use host::panel_keys;
 
 /// Gives the key guide its text: a box in the lower right corner of what is

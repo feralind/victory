@@ -357,6 +357,10 @@ extern "C" fn ffxCreateContext(
     // SAFETY: a NUL-terminated name the DLL keeps, if any.
     let name = (!version.name.is_null())
         .then(|| unsafe { CStr::from_ptr(version.name) }.to_string_lossy());
+    victory_gpu::external::note_upscaler(
+        name.as_deref().unwrap_or("?"),
+        f64::from(upscale.max_render[0]) / f64::from(upscale.max_output[0].max(1)),
+    );
     tracing::info!(
         provider = name.as_deref().unwrap_or("?"),
         id = format_args!("{:#x}", version.id),

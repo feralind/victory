@@ -1,4 +1,4 @@
-//! Diagnostics: the run's numbers on the picture (`VICTORY_PANEL=1`; off by
+//! The run's numbers on the picture (`VICTORY_PANEL=1`; off by
 //! default; F3 shows and hides it while our window has the focus): white
 //! text on a black box in the upper left corner of what is shown, so that a
 //! screenshot carries them, with what it costs itself on the submitting
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3, VK_F4};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::{Host, HostList, transition};
@@ -27,8 +27,8 @@ const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 10);
 /// Characters in a line, lines, and the box's rim in dots.
 const COLUMNS: u32 = 36;
-/// The rows below the head: nine pairs, a rule, three lines of the PC's own.
-const PAIRS: u32 = 9;
+/// The rows below the head: pairs, a rule, three lines of the PC's own.
+const PAIRS: u32 = 11;
 const NOTES: u32 = 3;
 /// Dots of the head (the rate at twice the size) and of the rule.
 const HEAD: u32 = 2 * CELL.1 + 2;
@@ -304,6 +304,7 @@ const COUNTERS: usize = 12;
 impl Counters {
     fn now() -> Counters {
         use super::{CARD_CLOCK_US, COPY_BACK, PREPARING};
+        #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, peek};
         let get = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
         Counters([
@@ -316,9 +317,15 @@ impl Counters {
             get(&COPY_BACK[1]),
             get(&crate::shadow::CARD_STATS[0]),
             crate::draw::dropped_now(),
+            #[cfg(feature = "diagnostics")]
             peek(C::RecordNs),
+            #[cfg(not(feature = "diagnostics"))]
+            0,
             crate::draw::drawn(),
+            #[cfg(feature = "diagnostics")]
             crate::framegen::shown_total(),
+            #[cfg(not(feature = "diagnostics"))]
+            0,
         ])
     }
 
@@ -432,7 +439,7 @@ fn pc_memory() -> (u64, u64) {
 /// frames, where it runs): the log has the real one beside it, as before.
 fn text(c: &[f64; COUNTERS], ms: f64, rates: (f64, f64, f64), busy: f64, host: &Host) -> Vec<Row> {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    let (_, private) = crate::copystat::process_memory();
+    let (_, private) = super::process_memory();
     let [budget, used, ..] = host.video_memory().unwrap_or_default();
     let (pc_used, pc_all) = pc_memory();
     let idle = (c[1] / 1e3).min(ms);
@@ -440,6 +447,8 @@ fn text(c: &[f64; COUNTERS], ms: f64, rates: (f64, f64, f64), busy: f64, host: &
     let pair = |name: &str, value: String| Row::Pair(name.to_owned(), value);
     let mut rows = vec![
         Row::Head(format!("{shown:.0}"), format!("{:.1} MS", 1e3 / shown.max(0.001))),
+        pair("UPSCALER", upscaler()),
+        pair("FRAME GEN", frame_generation().to_owned()),
         pair("30 S HIGH", format!("{:.1} FPS", rates.0)),
         pair("30 S LOW", format!("{:.1} FPS", rates.1)),
         pair("30 S AVG", format!("{:.1} FPS", rates.2)),
@@ -455,6 +464,38 @@ fn text(c: &[f64; COUNTERS], ms: f64, rates: (f64, f64, f64), busy: f64, host: &
     let last = KEYS.lock().unwrap_or_else(|e| e.into_inner()).map_or_else(|| last.clone(), |layout| with_keys(last, layout));
     rows.extend([processor.clone(), card.clone(), last].map(Row::Note));
     rows
+}
+
+/// The upscaler, short: the host's FidelityFX by its version and the
+/// render scale's preset ("FSR 4.1 QUALITY"), or the title's own.
+fn upscaler() -> String {
+    let Some((provider, scale)) = crate::external::upscaler() else {
+        return "THE TITLES OWN".into();
+    };
+    // "4.1.1 *": major and minor.
+    let version: String = provider.split(['.', ' ']).filter(|p| !p.is_empty()).take(2).collect::<Vec<_>>().join(".");
+    format!("FSR {version} {}", preset(Some(scale)))
+}
+
+/// FidelityFX's name for a render scale (render size over output size).
+fn preset(scale: Option<f64>) -> String {
+    let Some(scale) = scale else {
+        return "NATIVE AA".into();
+    };
+    let named = [(1.0, "NATIVE AA"), (1.0 / 1.3, "ULTRA QUALITY"), (1.0 / 1.5, "QUALITY"), (1.0 / 1.7, "BALANCED"), (0.5, "PERFORMANCE"), (1.0 / 3.0, "ULTRA PERF")];
+    named
+        .iter()
+        .find(|(s, _)| (s - scale).abs() < 0.02)
+        .map_or_else(|| format!("{scale:.2}X"), |(_, name)| (*name).to_owned())
+}
+
+/// The host frame generator's state in this build.
+fn frame_generation() -> &'static str {
+    #[cfg(feature = "diagnostics")]
+    if crate::framegen::enabled() {
+        return "FSR FG ON";
+    }
+    "OFF"
 }
 
 /// The frame rate on the screen: `shown` frames a real frame of `ms` (with
@@ -535,8 +576,11 @@ pub(super) struct Panel {
     buffers: Option<Buffers>,
     failed: bool,
     /// For the title's UI layer under frame generation.
+    #[cfg(feature = "diagnostics")]
     over: Option<Buffers>,
+    #[cfg(feature = "diagnostics")]
     over_failed: bool,
+    #[cfg(feature = "diagnostics")]
     over_changed: bool,
 }
 
@@ -554,8 +598,11 @@ impl Panel {
             changed: false,
             buffers: None,
             failed: false,
+            #[cfg(feature = "diagnostics")]
             over: None,
+            #[cfg(feature = "diagnostics")]
             over_failed: false,
+            #[cfg(feature = "diagnostics")]
             over_changed: false,
         }
     }
@@ -566,9 +613,12 @@ impl Panel {
         // F4 (with `VICTORY_CAPTURE`): the next frame saved and listed, as
         // `VICTORY_CAPTURE_FRAMES` would (its targets too, with
         // `VICTORY_DUMP_TARGETS`): what is on the screen when it is seen.
-        static F4: AtomicBool = AtomicBool::new(false);
-        if key_pressed(VK_F4, &F4) {
-            crate::capture::ask(crate::queue::presented() + 2);
+        #[cfg(feature = "diagnostics")]
+        {
+            static F4: AtomicBool = AtomicBool::new(false);
+            if key_pressed(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F4, &F4) {
+                crate::capture::ask(crate::queue::presented() + 2);
+            }
         }
         if pressed() {
             shown().fetch_xor(true, Ordering::Relaxed);
@@ -599,7 +649,10 @@ impl Panel {
         let busy = processors_busy(&mut self.busy);
         self.lines = text(&c, ms, rates, busy, host);
         self.changed = true;
-        self.over_changed = true;
+        #[cfg(feature = "diagnostics")]
+        {
+            self.over_changed = true;
+        }
         (self.since, self.frames) = (now, 0);
     }
 
@@ -620,6 +673,7 @@ impl Panel {
             return;
         }
         // Not the title's: the frame recorder leaves it out.
+        #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
         let changed = std::mem::take(&mut self.changed);
         if !self.failed {

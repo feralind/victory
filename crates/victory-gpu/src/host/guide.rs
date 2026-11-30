@@ -391,11 +391,8 @@ fn drawn(title: &str, rows: &[Entry], form: Form, room: (u32, u32), panel: (u32,
 }
 
 /// What the numbers' panel takes of a picture that high, in pixels.
-fn panel(_height: u32) -> (u32, u32) {
-    #[cfg(feature = "diagnostics")]
-    return super::panel::taken(_height);
-    #[cfg(not(feature = "diagnostics"))]
-    (0, 0)
+fn panel(height: u32) -> (u32, u32) {
+    super::panel::taken(height)
 }
 
 /// What a box was made for: the picture's size and format, what is shown and

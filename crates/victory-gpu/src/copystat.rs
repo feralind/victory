@@ -5,6 +5,7 @@
 //! `VICTORY_MEMORY_CATEGORIES=1` for one extra periodic line that gathers the
 //! memory categories already counted here into one approximation.
 
+use crate::host::process_memory;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -573,22 +574,6 @@ mod own_tests {
         drop(block);
         assert!(owned(7) < u64::MAX / 2, "no count below zero");
     }
-}
-
-/// The process's memory in bytes: in physical memory, and committed
-/// (private bytes).
-pub(crate) fn process_memory() -> (u64, u64) {
-    use windows_sys::Win32::System::ProcessStatus::{
-        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut c = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
 }
 
 /// The PC's memory in bytes: physical memory free, and what is left to
