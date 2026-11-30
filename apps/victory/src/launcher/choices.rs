@@ -166,6 +166,49 @@ pub(super) const SAFE_EXTRA: Switches = &[
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Build {
+    pub(super) exe: String,
+    pub(super) cache: String,
+}
+
+const OLD_EXE: &str = r"H:\slak-fix-fill\target\diag\valhalla.exe";
+const PORT_EXE: &str = r"H:\slak-port\target\diag\valhalla.exe";
+
+pub(super) fn same_path(a: &str, b: &str) -> bool {
+    a.replace('/', "\\")
+        .eq_ignore_ascii_case(&b.replace('/', "\\"))
+}
+
+impl Build {
+    pub(super) fn name(&self, current: &str) -> String {
+        if same_path(&self.exe, current) {
+            "This build".into()
+        } else if same_path(&self.exe, OLD_EXE) {
+            "Old build (Best)".into()
+        } else if same_path(&self.exe, PORT_EXE) {
+            "Port".into()
+        } else {
+            let exe = std::path::Path::new(&self.exe);
+            super::build_root(exe)
+                .file_name()
+                .unwrap_or(exe.as_os_str())
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
+
+    pub(super) fn is_old(&self) -> bool {
+        same_path(&self.exe, OLD_EXE)
+    }
+
+    pub(super) fn discovered(&self, current: &str) -> bool {
+        [current, OLD_EXE, PORT_EXE]
+            .iter()
+            .any(|p| same_path(&self.exe, p))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Choices {
     pub(super) exe: String,
     pub(super) extra: String,
@@ -175,6 +218,8 @@ pub(super) struct Choices {
     pub(super) keep_old: bool,
     pub(super) prepare: bool,
     pub(super) safe: bool,
+    pub(super) builds: Vec<Build>,
+    pub(super) selected_build: String,
     env: Env,
 }
 
@@ -189,6 +234,8 @@ impl Default for Choices {
             keep_old: false,
             prepare: true,
             safe: false,
+            builds: Vec::new(),
+            selected_build: String::new(),
             env: DEFAULTS
                 .iter()
                 .map(|&(k, v)| (k.into(), v.into()))
@@ -220,6 +267,23 @@ impl Choices {
         c.prepare = options.get("PREPARE").is_none_or(|v| v != "0");
         c.keep_old = options.get("KEEP_OLD_CACHES").is_some_and(|v| v == "1");
         c.safe = options.get("SAFE").is_some_and(|v| v == "1");
+        c.selected_build = options.remove("SELECTED_BUILD").unwrap_or_default();
+        for (key, exe) in &options {
+            if let Some(index) = key
+                .strip_prefix("BUILD_EXE_")
+                .and_then(|n| n.parse::<usize>().ok())
+                && !exe.is_empty()
+                && !c.builds.iter().any(|b| same_path(&b.exe, exe))
+            {
+                c.builds.push(Build {
+                    exe: exe.clone(),
+                    cache: options
+                        .get(&format!("BUILD_CACHE_{index:08}"))
+                        .cloned()
+                        .unwrap_or_default(),
+                });
+            }
+        }
         c.env = options.into_iter().filter(|(k, _)| is_env(k)).collect();
         normalize(&mut c.env);
         Ok(c)
@@ -237,11 +301,55 @@ impl Choices {
             u8::from(self.safe),
             self.extra
         );
+        use std::fmt::Write;
+        let _ = writeln!(text, "SELECTED_BUILD={}", self.selected_build);
+        for (i, build) in self.builds.iter().enumerate() {
+            let _ = writeln!(text, "BUILD_EXE_{i:08}={}", build.exe);
+            let _ = writeln!(text, "BUILD_CACHE_{i:08}={}", build.cache);
+        }
         for (key, value) in &self.env {
-            use std::fmt::Write;
             let _ = writeln!(text, "{key}={value}");
         }
         text
+    }
+
+    pub(super) fn discover_builds(&mut self, current: &str) {
+        for (exe, cache) in [
+            (current, ""),
+            (OLD_EXE, r"%LOCALAPPDATA%\VIctory\cache-slaktarn"),
+            (PORT_EXE, ""),
+        ]
+        .into_iter()
+        .rev()
+        {
+            if let Some(at) = self.builds.iter().position(|b| same_path(&b.exe, exe)) {
+                let build = self.builds.remove(at);
+                self.builds.insert(0, build);
+            } else if std::path::Path::new(exe).is_file() {
+                self.builds.insert(
+                    0,
+                    Build {
+                        exe: exe.into(),
+                        cache: cache.into(),
+                    },
+                );
+            }
+        }
+        if self.build().is_none() {
+            self.selected_build = current.into();
+        }
+    }
+
+    pub(super) fn build(&self) -> Option<&Build> {
+        self.builds
+            .iter()
+            .find(|b| same_path(&b.exe, &self.selected_build))
+    }
+
+    pub(super) fn build_mut(&mut self) -> Option<&mut Build> {
+        self.builds
+            .iter_mut()
+            .find(|b| same_path(&b.exe, &self.selected_build))
     }
 
     pub(super) fn get(&self, key: &str) -> &str {
@@ -368,6 +476,34 @@ pub(super) fn game_path(c: &Choices) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_paths_selection_and_cache_overrides_round_trip() -> Result<()> {
+        let exe = r"H:\Runtime Copies\Port=custom\target\diag\valhalla.exe";
+        let text = format!(
+            "SELECTED_BUILD={exe}\nBUILD_EXE_00000000={exe}\n\
+            BUILD_CACHE_00000000=%LOCALAPPDATA%\\VIctory\\custom cache\n\
+            BUILD_EXE_00000001={OLD_EXE}\nBUILD_CACHE_00000001=\n"
+        );
+        let mut choices = Choices::from_ini(&text)?;
+        choices.discover_builds(exe);
+        assert_eq!(
+            choices.build().unwrap().cache,
+            r"%LOCALAPPDATA%\VIctory\custom cache"
+        );
+        assert_eq!(choices.build().unwrap().name(exe), "This build");
+        assert!(
+            choices
+                .builds
+                .iter()
+                .find(|b| b.is_old())
+                .unwrap()
+                .cache
+                .is_empty()
+        );
+        assert_eq!(Choices::from_ini(&choices.saved())?, choices);
+        Ok(())
+    }
 
     #[test]
     fn defaults_match_slaktarn_port_ini() {

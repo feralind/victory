@@ -2,8 +2,11 @@
 //! Adapted from ReTerryDavis/ReVIctory (925ac0a), GPL-3.0-or-later.
 mod cache;
 mod choices;
+mod status;
+pub(crate) use status::report_status;
 mod window;
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Write as _};
 use std::os::windows::fs::OpenOptionsExt;
@@ -17,7 +20,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use cache::{Cache, build_id};
-use choices::{Choices, Env, expand, game_path};
+use choices::{Choices, Env, expand, game_path, same_path};
+use status::Counts;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -30,6 +34,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CANCELLED_CODE: u32 = 0xC000_013A;
 static BUSY: AtomicBool = AtomicBool::new(false);
 static CANCELLED: AtomicBool = AtomicBool::new(false);
+static CACHE_ACCESS: Mutex<()> = Mutex::new(());
 static ACTIVE_JOB: Mutex<Option<usize>> = Mutex::new(None);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,6 +165,101 @@ impl Job {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Capabilities {
+    shaders: bool,
+    warm_used: bool,
+    warm_all: bool,
+    shader_progress: bool,
+    warm_progress: bool,
+    status: bool,
+}
+
+impl Capabilities {
+    fn supports(self, job: Job) -> bool {
+        match job {
+            Job::Shaders => self.shaders,
+            Job::Warm => self.warm_used,
+            Job::WarmAll => self.warm_all,
+            Job::Play => true,
+        }
+    }
+}
+
+fn build_root(exe: &Path) -> PathBuf {
+    let beside = exe.parent().unwrap_or(Path::new("."));
+    if let Some(target) = beside.parent().filter(|p| {
+        p.file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("target"))
+    }) && let Some(root) = target.parent()
+    {
+        return root.to_owned();
+    }
+    beside
+        .ancestors()
+        .find(|p| p.join(".victory-root").is_file())
+        .unwrap_or(beside)
+        .to_owned()
+}
+
+fn build_cache(c: &Choices) -> Result<Cache> {
+    let _guard = CACHE_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
+    let build = c.build().context("choose a Valhalla build")?;
+    let exe = PathBuf::from(&build.exe);
+    let id = build_id(&exe)?;
+    let override_dir = PathBuf::from(expand(&build.cache));
+    if !build.cache.is_empty() && override_dir.is_dir() {
+        return Cache::existing(std::path::absolute(override_dir)?, id);
+    }
+    let mut listed = HashSet::from([id.clone()]);
+    let mut keep = c.keep_old;
+    let home = home()?;
+    let canonical_home = home.canonicalize()?;
+    // A status worker can hold an older selection while the user saves a
+    // change. Protect both the worker's list and the latest persisted list.
+    let saved = fs::read_to_string(home.join("launcher.txt"))
+        .ok()
+        .and_then(|text| Choices::from_ini(&text).ok());
+    keep |= saved.as_ref().is_some_and(|choices| choices.keep_old);
+    let mut visited = HashSet::new();
+    for other in c
+        .builds
+        .iter()
+        .chain(saved.iter().flat_map(|choices| &choices.builds))
+    {
+        if !visited.insert((&other.exe, &other.cache)) {
+            continue;
+        }
+        if !same_path(&build.exe, &other.exe) {
+            match build_id(Path::new(&other.exe)) {
+                Ok(id) => {
+                    listed.insert(id);
+                }
+                // Keep caches if an executable cannot be identified reliably.
+                Err(e)
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
+                Err(_) => keep = true,
+            }
+        }
+        if !other.cache.is_empty()
+            && let Ok(path) = PathBuf::from(expand(&other.cache)).canonicalize()
+            && path.parent().is_some_and(|parent| parent == canonical_home)
+            && let Some(id) = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_prefix("cache-build-"))
+        {
+            listed.insert(id.to_owned());
+        }
+    }
+    let legacy = c
+        .environment()
+        .get("VICTORY_CACHE_DIR")
+        .map(|dir| PathBuf::from(expand(dir)));
+    Cache::open(&home, id, keep, legacy.as_deref(), &listed)
+}
+
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
@@ -185,6 +285,7 @@ fn home_lock(home: &Path) -> Result<fs::File> {
 }
 
 fn keep(c: &Choices) -> Result<()> {
+    let _guard = CACHE_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
     let home = home()?;
     let temp = home.join(format!("launcher-{}.tmp", std::process::id()));
     fs::write(&temp, c.saved())?;
@@ -193,10 +294,29 @@ fn keep(c: &Choices) -> Result<()> {
 }
 
 pub(crate) fn import(path: &Path) -> Result<()> {
-    let c = Choices::from_ini(
+    let mut c = Choices::from_ini(
         &fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?,
     )?;
-    let _lock = home_lock(&home()?)?;
+    let home = home()?;
+    let _lock = home_lock(&home)?;
+    let exe = std::env::current_exe()?;
+    let old = kept(&home, &exe)?;
+    c.builds = old.builds;
+    c.selected_build = old.selected_build;
+    if !c.root.is_empty() {
+        let imported = PathBuf::from(expand(&c.root)).join(r"target\diag\valhalla.exe");
+        if imported.is_file() {
+            c.selected_build = std::path::absolute(imported)?
+                .to_string_lossy()
+                .into_owned();
+            if c.build().is_none() {
+                c.builds.push(choices::Build {
+                    exe: c.selected_build.clone(),
+                    cache: String::new(),
+                });
+            }
+        }
+    }
     keep(&c)?;
     println!("Imported {}", path.display());
     Ok(())
@@ -208,6 +328,7 @@ fn kept(home: &Path, exe: &Path) -> Result<Choices> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Choices::default(),
         Err(e) => return Err(e).context("reading launcher.txt"),
     };
+    c.discover_builds(&exe.to_string_lossy());
     if game_path(&c).is_file() {
         return Ok(c);
     }
@@ -235,32 +356,16 @@ struct Launch {
     logs: PathBuf,
     stamp: String,
     cache: PathBuf,
+    old_build: bool,
 }
 
 impl Launch {
     fn new(c: &Choices, cache: PathBuf) -> Result<Self> {
-        let exe = std::env::current_exe()?;
+        let build = c.build().context("choose a Valhalla build")?;
+        let exe = std::path::absolute(&build.exe)?;
         let game = std::path::absolute(game_path(c))?;
-        anyhow::ensure!(game.is_file(), "the game's executable was not found");
         let dir = game.parent().context("the game directory was not found")?;
-        let beside = exe
-            .parent()
-            .context("the launcher directory was not found")?;
-        let cwd = if c.root.is_empty() {
-            // Keep working-directory config discovery for an in-tree build.
-            beside
-                .ancestors()
-                .find(|p| p.join(".victory-root").is_file())
-                .unwrap_or(beside)
-                .to_owned()
-        } else {
-            let root = PathBuf::from(expand(&c.root));
-            if root.is_dir() {
-                root
-            } else {
-                beside.to_owned()
-            }
-        };
+        let cwd = build_root(&exe);
         let stamp = format!(
             "valhalla-{}-{}",
             std::time::SystemTime::now()
@@ -269,7 +374,6 @@ impl Launch {
             std::process::id()
         );
         let logs = std::path::absolute(c.logs())?;
-        fs::create_dir_all(&logs)?;
         let env = job_env(c, dir, &cache, &stamp);
         Ok(Self {
             exe,
@@ -279,11 +383,18 @@ impl Launch {
             logs,
             stamp,
             cache,
+            old_build: build.is_old(),
         })
     }
 
     fn command(&self, job: Job) -> Command {
-        let mut cmd = Command::new(&self.exe);
+        let mut cmd = self.runtime_command(&self.exe);
+        cmd.args(job.arguments());
+        cmd
+    }
+
+    fn runtime_command(&self, exe: &Path) -> Command {
+        let mut cmd = Command::new(exe);
         for (key, _) in std::env::vars_os() {
             if key
                 .to_string_lossy()
@@ -293,73 +404,69 @@ impl Launch {
                 cmd.env_remove(key);
             }
         }
-        cmd.args(job.arguments())
-            .envs(&self.env)
+        cmd.envs(&self.env)
             .current_dir(&self.cwd)
             .stdin(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW);
         cmd
     }
 
-    fn prep_key(&self) -> String {
-        let mut hasher = blake3::Hasher::new();
-        for (key, value) in &self.env {
-            if !matches!(
-                key.as_str(),
-                "VICTORY_LOG" | "VICTORY_LOG_FILE" | "VICTORY_DSTORAGE_LOG" | "VICTORY_RECORD"
-            ) && !value.contains(&self.stamp)
-            {
-                hasher.update(key.as_bytes());
-                hasher.update(b"\0");
-                hasher.update(value.as_bytes());
-                hasher.update(b"\0");
-            }
-        }
-        hasher.finalize().to_hex().to_string()
-    }
-
-    fn marker(&self, job: Job) -> PathBuf {
-        self.cache.join(match job {
-            Job::Shaders => ".launcher-shaders",
-            _ => ".launcher-warm-used",
-        })
-    }
-
-    fn signature(&self, job: Job) -> String {
-        let mut key = self.prep_key();
-        if job != Job::Shaders {
-            for name in [
-                "early-pipelines.txt",
-                "known-pipelines.bin",
-                "known-shaders.bin",
-            ] {
-                let path = self.cache.join("pipelines").join(name);
-                if name == "early-pipelines.txt" {
-                    if let Ok(contents) = fs::read_to_string(&path) {
-                        // The recorder writes the set in arbitrary order.
-                        let mut lines = contents.lines().collect::<Vec<_>>();
-                        lines.sort_unstable();
-                        lines.dedup();
-                        key.push_str(blake3::hash(lines.join("\n").as_bytes()).to_hex().as_str());
-                    }
-                } else if let Ok(meta) = fs::metadata(&path) {
-                    key.push_str(&format!(":{}", meta.len()));
-                }
-            }
-        }
-        key
-    }
-
-    fn prepared(&self, job: Job) -> bool {
-        let present = match job {
-            Job::Shaders => self.cache.join("shaders").is_dir(),
-            _ => self.cache.join("pipelines/warm-done.txt").is_file(),
+    fn capabilities(&self) -> Capabilities {
+        let help = |args: &[&str]| {
+            let out = self
+                .runtime_command(&self.exe)
+                .args(args)
+                .arg("--help")
+                .output()
+                .ok()?;
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
         };
-        present && fs::read_to_string(self.marker(job)).is_ok_and(|old| old == self.signature(job))
+        let shaders = help(&["shaders"]).is_some();
+        let warm = help(&["warm"]);
+        Capabilities {
+            shaders,
+            warm_used: warm.as_ref().is_some_and(|help| help.contains("--used")),
+            warm_all: warm.is_some(),
+            shader_progress: shaders && help(&["shaders", "--progress"]).is_some(),
+            warm_progress: warm.is_some() && help(&["warm", "--progress"]).is_some(),
+            status: help(&["launcher-status"]).is_some(),
+        }
     }
 
-    fn mark_prepared(&self, job: Job) -> Result<()> {
-        fs::write(self.marker(job), self.signature(job)).context("saving cache preparation state")
+    fn counts(&self, capabilities: Capabilities, cancellable: bool) -> Result<Counts> {
+        let approx = !capabilities.status;
+        let own = std::env::current_exe()?;
+        let mut cmd = self.runtime_command(if approx { &own } else { &self.exe });
+        cmd.arg("launcher-status")
+            .arg(
+                self.game
+                    .parent()
+                    .context("the game directory was not found")?,
+            )
+            .arg(&self.cache)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if approx {
+            cmd.arg("--approx");
+            // The Old build predates the Port's opt-in translator switch.
+            if self.old_build {
+                cmd.env_remove("VICTORY_PARTICLE_KNEE");
+            }
+        }
+        let mut child = cmd.spawn().context("starting the cache status check")?;
+        let _guard = attach_job(&mut child, cancellable)?;
+        let result = child.wait_with_output()?;
+        anyhow::ensure!(
+            result.status.success(),
+            "Cache status check failed: {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        );
+        String::from_utf8_lossy(&result.stdout)
+            .lines()
+            .find_map(Counts::parse)
+            .context("the build did not report its cache status")
     }
 }
 
@@ -382,7 +489,7 @@ fn job_env(c: &Choices, game_dir: &Path, cache: &Path, stamp: &str) -> Env {
 }
 
 /// Does the requested jobs one after the other, up to the first failure.
-fn start(window: HWND, requested: Vec<Job>, c: Choices, cache: PathBuf) {
+fn start(window: HWND, requested: Vec<Job>, c: Choices) {
     if BUSY.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -391,15 +498,38 @@ fn start(window: HWND, requested: Vec<Job>, c: Choices, cache: PathBuf) {
     std::thread::spawn(move || {
         let mut last = Job::Play;
         let result = (|| -> Result<u32> {
-            let launch = Launch::new(&c, cache)?;
+            let launch = Launch::new(&c, build_cache(&c)?.dir)?;
+            anyhow::ensure!(launch.game.is_file(), "the game's executable was not found");
+            fs::create_dir_all(&launch.logs)?;
             let auto = requested.last() == Some(&Job::Play) && c.prepare;
-            let jobs = if auto {
+            let capabilities = if auto || requested != [Job::Play] {
+                launch.capabilities()
+            } else {
+                Capabilities::default()
+            };
+            let jobs = if auto && (capabilities.shaders || capabilities.warm_used) {
+                window::status(target as HWND, "Checking the selected build's cache ...");
+                window::progress(
+                    target as HWND,
+                    Some(Progress {
+                        step: 1,
+                        steps: 1,
+                        title: "Checking cache".into(),
+                        done: 0,
+                        total: 0,
+                        detail: "Reading the shader and pipeline inventories...".into(),
+                    }),
+                );
+                let result = launch.counts(capabilities, true);
+                if CANCELLED.load(Ordering::Acquire) {
+                    return Ok(CANCELLED_CODE);
+                }
+                let counts = result?;
                 let mut jobs = Vec::new();
-                let translate = !launch.prepared(Job::Shaders);
-                if translate {
+                if capabilities.shaders && counts.translated < counts.shaders {
                     jobs.push(Job::Shaders);
                 }
-                if translate || !launch.prepared(Job::Warm) {
+                if capabilities.warm_used && counts.warm_missing > 0 {
                     jobs.push(Job::Warm);
                 }
                 jobs.push(Job::Play);
@@ -413,13 +543,18 @@ fn start(window: HWND, requested: Vec<Job>, c: Choices, cache: PathBuf) {
                 if CANCELLED.load(Ordering::Acquire) {
                     return Ok(CANCELLED_CODE);
                 }
+                anyhow::ensure!(
+                    capabilities.supports(job),
+                    "the selected build does not support {}",
+                    job.arguments().join(" ")
+                );
                 last = job;
                 window::status(target as HWND, &format!("{} ...", job.name()));
                 let failed = if job == Job::Play {
                     window::progress(target as HWND, None);
                     play(&launch, &c, target as HWND)?
                 } else {
-                    let code = run_with_progress(
+                    run_with_progress(
                         job,
                         i + 1,
                         prep_steps,
@@ -427,11 +562,11 @@ fn start(window: HWND, requested: Vec<Job>, c: Choices, cache: PathBuf) {
                         &prep_log,
                         i > 0,
                         target as HWND,
-                    )?;
-                    if code == 0 {
-                        launch.mark_prepared(job)?;
-                    }
-                    code
+                        match job {
+                            Job::Shaders => capabilities.shader_progress,
+                            _ => capabilities.warm_progress,
+                        },
+                    )?
                 };
                 if failed != 0 {
                     return Ok(failed);
@@ -472,12 +607,7 @@ pub(crate) fn run() -> Result<()> {
         let _lock = home_lock(&home)?;
         let exe = std::env::current_exe()?;
         let choices = kept(&home, &exe)?;
-        let legacy = choices
-            .environment()
-            .get("VICTORY_CACHE_DIR")
-            .map(|dir| PathBuf::from(expand(dir)));
-        let cache = Cache::open(&home, build_id(&exe)?, choices.keep_old, legacy.as_deref())?;
-        window::run(choices, cache)
+        window::run(choices, exe.to_string_lossy().into_owned())
     })();
     if let Err(ref error) = result {
         window::say(std::ptr::null_mut(), &format!("{error:#}"));
@@ -506,6 +636,28 @@ mod tests {
     }
 
     #[test]
+    fn commands_use_the_selected_build_and_tree() -> Result<()> {
+        let exe = r"H:\Runtime Copies\custom\target\diag\valhalla.exe";
+        let c = Choices::from_ini(&format!("SELECTED_BUILD={exe}\nBUILD_EXE_00000000={exe}\n"))?;
+        let launch = Launch::new(&c, PathBuf::from("cache"))?;
+        for (job, args) in [
+            (Job::Play, &["run"][..]),
+            (Job::Shaders, &["shaders"][..]),
+            (Job::Warm, &["warm", "--used"][..]),
+            (Job::WarmAll, &["warm"][..]),
+        ] {
+            let cmd = launch.command(job);
+            assert_eq!(cmd.get_program(), exe);
+            assert_eq!(
+                cmd.get_current_dir(),
+                Some(Path::new(r"H:\Runtime Copies\custom"))
+            );
+            assert_eq!(cmd.get_args().collect::<Vec<_>>(), args);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn reads_shader_and_pipeline_progress() {
         let p = parse_progress("PROGRESS shaders 8 10 1445 3", Job::Shaders, 1, 2).unwrap();
         assert_eq!((p.done, p.total, p.step, p.steps), (8, 10, 1, 2));
@@ -521,7 +673,7 @@ mod tests {
 struct JobGuard(HANDLE);
 
 impl JobGuard {
-    fn attach(process: HANDLE) -> Result<Self> {
+    fn attach(process: HANDLE, cancellable: bool) -> Result<Self> {
         // SAFETY: standard Win32 Job Object creation and assignment.
         unsafe {
             let h = CreateJobObjectW(null(), null());
@@ -545,7 +697,7 @@ impl JobGuard {
                 return Err(std::io::Error::last_os_error())
                     .context("attaching the preparation process");
             }
-            if let Ok(mut slot) = ACTIVE_JOB.lock() {
+            if cancellable && let Ok(mut slot) = ACTIVE_JOB.lock() {
                 *slot = Some(h as usize);
             }
             Ok(job)
@@ -565,6 +717,21 @@ impl Drop for JobGuard {
     }
 }
 
+fn attach_job(child: &mut std::process::Child, cancellable: bool) -> Result<JobGuard> {
+    let guard = match JobGuard::attach(child.as_raw_handle() as HANDLE, cancellable) {
+        Ok(job) => job,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
+    if cancellable && CANCELLED.load(Ordering::Acquire) {
+        cancel();
+    }
+    Ok(guard)
+}
+
 /// Runs a headless shader-translation or pipeline-warming child process with
 /// piped output, streaming live `PROGRESS` lines into the launcher UI while
 /// mirroring normal output into `launcher-output.txt`.
@@ -576,6 +743,7 @@ fn run_with_progress(
     log_path: &Path,
     append_log: bool,
     window: HWND,
+    supports_progress: bool,
 ) -> Result<u32> {
     let mut cmd = launch.command(job);
     if job == Job::Shaders {
@@ -586,9 +754,10 @@ fn run_with_progress(
                 .context("the game directory was not found")?,
         );
     }
-    cmd.arg("--progress")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    if supports_progress {
+        cmd.arg("--progress");
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let log_file = std::fs::OpenOptions::new()
         .create(true)
@@ -599,17 +768,7 @@ fn run_with_progress(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("{} could not be started", job.name()))?;
-    let _job_guard = match JobGuard::attach(child.as_raw_handle() as HANDLE) {
-        Ok(job) => job,
-        Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
-        }
-    };
-    if CANCELLED.load(Ordering::Acquire) {
-        cancel();
-    }
+    let _job_guard = attach_job(&mut child, true)?;
 
     let log = std::sync::Arc::new(Mutex::new(log_file));
     if let Ok(mut f) = log.lock() {

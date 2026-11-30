@@ -199,6 +199,43 @@ pub(crate) fn translation() -> [u8; 32] {
     }
 }
 
+/// Key for a manifest of shader cache entries under the current settings.
+pub fn inventory_key() -> String {
+    let _ = crate::host::host();
+    blake3::Hash::from_bytes(translation()).to_hex().to_string()
+}
+
+/// Read-only lookup key, using the same converter and settings as precompile.
+pub fn entry_key(container: &[u8]) -> String {
+    let input = [&build_for(container)[..], container].concat();
+    // The converter identity is used without invoking its translation step.
+    let converter = Translate {
+        translate: |_: &[u8]| unreachable!("a key lookup does not translate"),
+        source: SOURCE,
+        ran: AtomicBool::new(false),
+    };
+    victory_pipeline::CacheKey::new(&converter, &input).to_hex()
+}
+
+/// Counts inventoried entries with a valid shader cache header.
+pub fn count_entries(root: &std::path::Path, keys: &[String]) -> usize {
+    use std::io::Read;
+
+    keys.iter()
+        .filter(|hex| {
+            if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return false;
+            }
+            let mut header = [0; MAGIC.len()];
+            let path = root.join(&hex[..2]).join(&hex[2..]);
+            std::fs::File::open(path)
+                .and_then(|mut file| file.read_exact(&mut header))
+                .is_ok()
+                && &header == MAGIC
+        })
+        .count()
+}
+
 /// Puts the translation of `container` into the cache before any title asks
 /// for it (`victory shaders`): whether it was there already, or why it does
 /// not translate. The host is opened first, as a run does: what the card

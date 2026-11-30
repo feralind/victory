@@ -5,6 +5,7 @@
 
 #[cfg(test)]
 use std::ffi::c_void;
+use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
@@ -32,18 +33,28 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::choices::{
-    COPIES, CPU_SETS, Choices, DESCRIPTORS, FG_SENT_AHEAD, MEMORY, NO_ECOQOS, PIPELINES,
+    Build, COPIES, CPU_SETS, Choices, DESCRIPTORS, FG_SENT_AHEAD, MEMORY, NO_ECOQOS, PIPELINES,
     SAFE_GROUPS, SUBMISSIONS, SUBMIT_SPLIT, Switches, TEXTURES, THIN, TITLE_PRIORITIES, game_path,
+    same_path,
 };
-use super::{BUSY, CANCELLED_CODE, Cache, Job, Progress, TITLE, cancel, keep, start, wide};
+use super::{
+    BUSY, CANCELLED_CODE, Cache, Capabilities, Counts, Job, Launch, Progress, TITLE, build_cache,
+    cancel, fmt_num, keep, start, wide,
+};
 
 /// A job is over: its exit code, and what it was.
 pub(super) const DONE: u32 = WM_APP + 1;
 const UPDATE_PROGRESS: u32 = WM_APP + 2;
 const HIDE_MAIN: u32 = WM_APP + 3;
+const CACHE_UPDATED: u32 = WM_APP + 4;
+const CACHE_TIMER: usize = 1;
+const BUILD_HELP: &str = "Choose the Valhalla executable used to play and prepare the cache.";
+const OLD_BUILD_HELP: &str =
+    "F1, keyboard and mouse, and picture-fix switches work on Port and newer builds.";
 const MOUSE_LEAVE: u32 = 0x2a3;
 const EXE: i32 = 100;
 const EXTRA: i32 = 101;
+const EXISTING_CACHE: i32 = 102;
 
 const WIDTH: i32 = 1152;
 const HEIGHT: i32 = 648;
@@ -122,6 +133,8 @@ enum What {
     Minimize,
     Close,
     HomeSummary,
+    Build,
+    ApplyCache,
     Fsr,
     FsrVersion,
     Framegen,
@@ -151,6 +164,7 @@ enum Kind {
     Tab,
     WinBtn,
     HomePill,
+    BuildPicker,
     /// A GTA VI flat row with `< Value >` stepping.
     Step,
     /// A GTA VI flat row with a rose-pink pill switch.
@@ -275,7 +289,23 @@ const WIDGETS: &[Widget] = &[
         kind: Kind::HomePill,
         label: "Profile",
         help: "Click to configure picture settings.",
-        at: [266, 456, 620, 40],
+        at: [266, 359, 620, 36],
+    },
+    Widget {
+        what: What::Build,
+        scope: Scope::Tab(Tab::Home),
+        kind: Kind::BuildPicker,
+        label: "Build",
+        help: BUILD_HELP,
+        at: [266, 403, 620, 40],
+    },
+    Widget {
+        what: What::Build,
+        scope: Scope::Tab(Tab::Tools),
+        kind: Kind::BuildPicker,
+        label: "Build",
+        help: BUILD_HELP,
+        at: [42, 154, 640, 38],
     },
     row(
         What::Fsr,
@@ -613,13 +643,20 @@ const WIDGETS: &[Widget] = &[
         [572, 106, 110, 40],
         "Select the game's executable. Looks beside Valhalla and in configured game folders.",
     ),
+    button(
+        What::ApplyCache,
+        Scope::Tab(Tab::Tools),
+        "APPLY",
+        [572, 220, 110, 34],
+        "Set an existing cache folder for this build. Clear the field and apply to use its automatic cache.",
+    ),
     row(
         What::Prepare,
         Tab::Tools,
         Kind::Switch,
         "Translate and warm before playing",
-        194,
-        40,
+        265,
+        37,
         "Translate the game archives and warm used pipelines when the current build or settings need it.",
     ),
     row(
@@ -627,36 +664,36 @@ const WIDGETS: &[Widget] = &[
         Tab::Tools,
         Kind::Switch,
         "Keep old build caches",
-        238,
-        40,
-        "Keep previous build caches the next time a new Valhalla build starts.",
+        305,
+        37,
+        "Keep caches whose builds are no longer listed, including caches from before a rebuild.",
     ),
     button(
         What::Shaders,
         Scope::Tab(Tab::Tools),
         "TRANSLATE",
-        [42, 326, 204, 42],
+        [42, 378, 204, 40],
         "Translate the game's shader archives ahead of time.",
     ),
     button(
         What::Warm,
         Scope::Tab(Tab::Tools),
         "WARM USED",
-        [260, 326, 204, 42],
+        [260, 378, 204, 40],
         "Compile the pipelines earlier runs drew with.",
     ),
     button(
         What::WarmAll,
         Scope::Tab(Tab::Tools),
         "WARM ALL",
-        [478, 326, 204, 42],
+        [478, 378, 204, 40],
         "Compile all recorded pipelines in the current build's book.",
     ),
     button(
         What::ToolsLogs,
         Scope::Tab(Tab::Tools),
         "OPEN LOGS FOLDER",
-        [42, 432, 240, 40],
+        [42, 482, 240, 38],
         "Open the folder containing launcher and game logs.",
     ),
     Widget {
@@ -698,7 +735,13 @@ struct State {
     /// GTA VI white selection bar and the right-hand contextual inspector).
     selected: Option<usize>,
     status: String,
-    cache: Cache,
+    current: String,
+    cache: Option<Cache>,
+    capabilities: Option<Capabilities>,
+    counts: Option<Counts>,
+    cache_error: Option<String>,
+    cache_revision: usize,
+    checking_cache: bool,
     progress_window: usize,
     progress: Option<Progress>,
 }
@@ -882,12 +925,21 @@ fn is_on(what: What, c: &Choices) -> bool {
     }
 }
 
-fn usable(what: What, has_progress: bool) -> bool {
+fn usable(what: What, s: &State) -> bool {
+    let idle = !BUSY.load(Ordering::Acquire);
     match what {
-        What::Play => !BUSY.load(Ordering::Acquire) || has_progress,
-        What::Shaders
-        | What::Warm
-        | What::WarmAll
+        What::Play => idle || s.progress.is_some(),
+        What::Shaders | What::Warm | What::WarmAll => {
+            idle && s.capabilities.is_some_and(|caps| {
+                caps.supports(match what {
+                    What::Shaders => Job::Shaders,
+                    What::Warm => Job::Warm,
+                    _ => Job::WarmAll,
+                })
+            })
+        }
+        What::Build
+        | What::ApplyCache
         | What::Safe
         | What::Defaults
         | What::Browse
@@ -903,12 +955,44 @@ fn usable(what: What, has_progress: bool) -> bool {
         | What::Deadzone
         | What::MarkKey
         | What::Spike
-        | What::LogLevel => !BUSY.load(Ordering::Acquire),
+        | What::LogLevel => idle,
         _ => true,
     }
 }
 
-fn cache_summary(cache: &Cache) -> String {
+fn widget_help(w: &Widget, s: &State) -> &'static str {
+    match w.what {
+        What::Build | What::Toggle(KBM) | What::Toggle(PANEL)
+            if s.choices.build().is_some_and(Build::is_old) =>
+        {
+            OLD_BUILD_HELP
+        }
+        What::Toggle(_) if s.tab == Tab::Fixes && s.choices.build().is_some_and(Build::is_old) => {
+            OLD_BUILD_HELP
+        }
+        What::Shaders if s.capabilities.is_some_and(|caps| !caps.shaders) => {
+            "This build does not support the shaders command."
+        }
+        What::Warm if s.capabilities.is_some_and(|caps| !caps.warm_used) => {
+            "This build does not support warm --used."
+        }
+        What::WarmAll if s.capabilities.is_some_and(|caps| !caps.warm_all) => {
+            "This build does not support the warm command."
+        }
+        What::Shaders | What::Warm | What::WarmAll if s.capabilities.is_none() => {
+            "Checking which preparation commands this build supports."
+        }
+        _ => w.help,
+    }
+}
+
+fn cache_summary(s: &State) -> String {
+    let Some(cache) = &s.cache else {
+        return s
+            .cache_error
+            .clone()
+            .unwrap_or_else(|| "Checking build cache...".into());
+    };
     let mut summary = format!(
         "Build {}  \u{00b7}  {:.1} MiB freed",
         cache.id,
@@ -1404,6 +1488,107 @@ fn draw_waterfront(c: &Canvas) {
     }
 }
 
+fn draw_build_picker(c: &Canvas, s: &State, w: &Widget, hot: bool) {
+    let [x, y, width, height] = w.at;
+    c.round_argb(w.at, 4, if hot { 0xdc241638 } else { 0xe0180f28 });
+    c.stroke_round_argb(
+        w.at,
+        4,
+        1.0,
+        if hot {
+            0xc800_0000 | ROSE
+        } else {
+            BORDER_CRISP_ARGB
+        },
+    );
+    c.text(w.label, [x + 16, y, 95, height], 13, 600, SUBTEXT, LINE);
+    let name = s
+        .choices
+        .build()
+        .map_or("Choose a build".into(), |b| b.name(&s.current));
+    c.text(
+        &name,
+        [x + 108, y, width - 150, height],
+        15,
+        600,
+        INK,
+        LINE | DT_RIGHT,
+    );
+    c.text(
+        "\u{25be}",
+        [x + width - 33, y, 20, height],
+        14,
+        600,
+        ROSE,
+        LINE | DT_CENTER,
+    );
+}
+
+fn draw_cache_status(c: &Canvas, s: &State) {
+    let at = [266, 451, 620, 86];
+    c.round_argb(at, 4, 0xe0180f28);
+    c.stroke_round_argb(at, 4, 1.0, BORDER_CRISP_ARGB);
+    let (state, colour, shaders, pipelines) = if let Some(n) = s.counts {
+        let (state, colour) = if n.translated < n.shaders {
+            ("NEEDS TRANSLATE", ORANGE)
+        } else if n.warmed < n.used {
+            ("NEEDS WARM", AMBER)
+        } else {
+            ("READY", TEAL)
+        };
+        let suffix = if n.approx { " (approx)" } else { "" };
+        (
+            state,
+            colour,
+            format!(
+                "Shaders: {} of {} translated{suffix}",
+                fmt_num(n.translated),
+                fmt_num(n.shaders)
+            ),
+            format!(
+                "Pipelines: {} of {} used pipelines warmed (approx)",
+                fmt_num(n.warmed),
+                fmt_num(n.used)
+            ),
+        )
+    } else {
+        let (label, detail) = if let Some(error) = &s.cache_error {
+            ("UNAVAILABLE", error.as_str())
+        } else if !game_path(&s.choices).is_file() {
+            (
+                "GAME REQUIRED",
+                "Choose the game executable to check its cache.",
+            )
+        } else {
+            (
+                "CHECKING CACHE",
+                "Reading the shader and pipeline inventories...",
+            )
+        };
+        (label, DIM, detail.to_owned(), String::new())
+    };
+    c.text(
+        &shaders,
+        [282, 460, 415, 31],
+        13,
+        600,
+        INK,
+        LINE | DT_END_ELLIPSIS,
+    );
+    c.text(
+        &pipelines,
+        [282, 491, 415, 31],
+        13,
+        400,
+        SUBTEXT,
+        LINE | DT_END_ELLIPSIS,
+    );
+    let badge = [710, 475, 158, 35];
+    c.round_argb(badge, 4, 0x2200_0000 | colour);
+    c.stroke_round_argb(badge, 4, 1.0, 0x6f00_0000 | colour);
+    c.text(state, badge, 12, 800, colour, LINE | DT_CENTER);
+}
+
 fn draw_home(c: &Canvas, s: &State) {
     c.gradient_v_argb([0, TOP_H, WIDTH, 68], 0x62140c20, 0x00140c20);
     c.gradient_v_argb([0, BOTTOM_Y - 96, WIDTH, 96], 0x00140c20, 0x94140c20);
@@ -1465,6 +1650,14 @@ fn draw_home(c: &Canvas, s: &State) {
             LINE | DT_CENTER,
         );
     }
+    if let Some((i, w)) = WIDGETS
+        .iter()
+        .enumerate()
+        .find(|(_, w)| w.what == What::Build && w.scope == Scope::Tab(Tab::Home))
+    {
+        draw_build_picker(c, s, w, s.hot == Some(i) && usable(w.what, s));
+    }
+    draw_cache_status(c, s);
 }
 
 fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
@@ -1492,7 +1685,7 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
 
     // Description body.
     c.text(
-        wgt.help,
+        widget_help(wgt, s),
         [x, y + 44, w, 120],
         13,
         400,
@@ -1522,11 +1715,13 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
             if on { ROSE } else { DIM },
         ));
     }
-    if s.tab == Tab::Tools {
-        meta.push(("BUILD ID", s.cache.id.clone(), INK));
+    if s.tab == Tab::Tools
+        && let Some(cache) = &s.cache
+    {
+        meta.push(("BUILD ID", cache.id.clone(), INK));
         meta.push((
             "CACHE SPACE FREED",
-            format!("{:.1} MiB", s.cache.freed as f64 / 1_048_576.0),
+            format!("{:.1} MiB", cache.freed as f64 / 1_048_576.0),
             TEAL,
         ));
     }
@@ -1614,27 +1809,29 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
             c.text("GAME EXECUTABLE", [42, 74, 640, 22], 13, 700, INK, LINE);
             c.round_argb([42, 106, 518, 40], 3, 0xff00_0000 | FIELD_RGB);
             c.stroke_round_argb([42, 106, 518, 40], 3, 1.0, BORDER_CRISP_ARGB);
-            c.text("BEFORE PLAYING", [42, 164, 640, 22], 13, 700, INK, LINE);
+            c.text(
+                "Use existing cache folder",
+                [42, 196, 518, 22],
+                12,
+                600,
+                SUBTEXT,
+                LINE,
+            );
+            c.round_argb([42, 220, 518, 34], 3, 0xff00_0000 | FIELD_RGB);
+            c.stroke_round_argb([42, 220, 518, 34], 3, 1.0, BORDER_CRISP_ARGB);
             c.text(
                 "SHADERS & PIPELINE CACHE",
-                [42, 298, 640, 22],
+                [42, 351, 640, 22],
                 13,
                 700,
                 INK,
                 LINE,
             );
-            c.text(
-                &cache_summary(&s.cache),
-                [42, 375, 640, 22],
-                12,
-                600,
-                TEAL,
-                LINE,
-            );
-            c.text("LOGS", [42, 405, 640, 22], 13, 700, INK, LINE);
+            c.text(&cache_summary(s), [42, 421, 640, 22], 12, 600, TEAL, LINE);
+            c.text("LOGS", [42, 455, 640, 22], 13, 700, INK, LINE);
             c.text(
                 &s.choices.logs().display().to_string(),
-                [296, 432, 386, 40],
+                [296, 482, 386, 38],
                 12,
                 400,
                 SUBTEXT,
@@ -1654,12 +1851,11 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
         })
         .or_else(|| first_inspectable(s.tab));
 
-    let has_progress = s.progress.is_some();
     for (n, w) in WIDGETS.iter().enumerate() {
         if w.scope != Scope::Tab(s.tab) {
             continue;
         }
-        let on = usable(w.what, has_progress);
+        let on = usable(w.what, s);
         let highlighted = active_idx == Some(n);
         let hot = on && s.hot == Some(n);
         let [x, y, wide, h] = w.at;
@@ -1785,6 +1981,7 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
                     if on { 0xffffffff } else { 0xff8b7ca1 },
                 );
             }
+            Kind::BuildPicker => draw_build_picker(c, s, w, hot),
             Kind::Button => {
                 let (fill, border, fg) = if !on {
                     (0x14ffffff, HAIRLINE_SOFT_ARGB, FAINT)
@@ -1826,7 +2023,7 @@ fn draw_bottom_bar(c: &Canvas, s: &State) {
     } else if is_error {
         (AMBER, "LAST RUN ERROR", AMBER)
     } else {
-        (TEAL, "READY TO PLAY", INK)
+        (TEAL, "GAME FOUND", INK)
     };
 
     if let Some((n, area)) = WIDGETS
@@ -1940,7 +2137,7 @@ fn draw_bottom_bar(c: &Canvas, s: &State) {
                 .hot
                 .map(|idx| &WIDGETS[idx])
                 .filter(|w| w.what != What::StatusArea)
-                .map(|w| w.help);
+                .map(|w| widget_help(w, s));
 
             let (detail, detail_col): (String, u32) = if let Some(help) = hovered_help {
                 (help.to_owned(), DIM)
@@ -1956,7 +2153,7 @@ fn draw_bottom_bar(c: &Canvas, s: &State) {
                     AMBER,
                 )
             } else {
-                (cache_summary(&s.cache), SUBTEXT)
+                (cache_summary(s), SUBTEXT)
             };
             c.text(
                 &detail,
@@ -1976,7 +2173,7 @@ fn draw_bottom_bar(c: &Canvas, s: &State) {
         .find(|(_, w)| w.what == What::Play)
     {
         let has_progress = s.progress.is_some();
-        let on = usable(w.what, has_progress);
+        let on = usable(w.what, s);
         let hot = on && s.hot == Some(n);
         if has_progress {
             let (fill, border, fg) = if hot {
@@ -2215,13 +2412,88 @@ fn again(window: HWND) {
     unsafe { InvalidateRect(window, null(), 0) };
 }
 
+fn refresh_cache(window: HWND) {
+    with(|s| {
+        s.cache_revision = s.cache_revision.wrapping_add(1);
+        s.counts = None;
+        s.cache_error = None;
+    });
+    // SAFETY: a coalescing timer owned by our window.
+    unsafe { SetTimer(window, CACHE_TIMER, 350, None) };
+    again(window);
+}
+
+fn inspect_cache(window: HWND) {
+    if BUSY.load(Ordering::Acquire) {
+        return;
+    }
+    let Some((revision, choices)) = with(|s| {
+        if s.checking_cache {
+            return None;
+        }
+        s.checking_cache = true;
+        Some((s.cache_revision, s.choices.clone()))
+    })
+    .flatten() else {
+        return;
+    };
+    let target = window as usize;
+    std::thread::spawn(move || {
+        let result = (|| -> Result<Option<Counts>> {
+            let mut cache = build_cache(&choices)?;
+            let launch = Launch::new(&choices, cache.dir.clone())?;
+            let capabilities = launch.capabilities();
+            let current = with(|s| {
+                if s.cache_revision != revision {
+                    return false;
+                }
+                if let Some(previous) = &s.cache
+                    && previous.dir == cache.dir
+                {
+                    cache.freed += previous.freed;
+                }
+                s.cache = Some(cache);
+                s.capabilities = Some(capabilities);
+                true
+            })
+            .unwrap_or(false);
+            if current {
+                // SAFETY: a repaint notification for our window.
+                unsafe { PostMessageW(target as HWND, CACHE_UPDATED, 0, 0) };
+            }
+            if current && game_path(&choices).is_file() {
+                return launch.counts(capabilities, false).map(Some);
+            }
+            Result::Ok(None)
+        })();
+        let stale = with(|s| {
+            s.checking_cache = false;
+            if s.cache_revision != revision {
+                return true;
+            }
+            match result {
+                Result::Ok(counts) => s.counts = counts,
+                Err(error) => s.cache_error = Some(format!("{error:#}")),
+            }
+            false
+        })
+        .unwrap_or(false);
+        // SAFETY: the message carries no borrowed data.
+        unsafe { PostMessageW(target as HWND, CACHE_UPDATED, usize::from(stale), 0) };
+    });
+}
+
 fn sync_edits(window: HWND, tab: Tab) {
     // SAFETY: child EDIT controls of our window; only shown on the tab that hosts them.
     unsafe {
         let exe = GetDlgItem(window, EXE);
         let extra = GetDlgItem(window, EXTRA);
+        let cache = GetDlgItem(window, EXISTING_CACHE);
         if !exe.is_null() {
             ShowWindow(exe, if tab == Tab::Tools { SW_SHOW } else { SW_HIDE });
+        }
+        if !cache.is_null() {
+            ShowWindow(cache, if tab == Tab::Tools { SW_SHOW } else { SW_HIDE });
         }
         if !extra.is_null() {
             ShowWindow(
@@ -2314,13 +2586,14 @@ fn chosen(window: HWND) -> Choices {
 fn show(window: HWND, c: Choices) {
     set_text(window, EXE, &c.exe);
     set_text(window, EXTRA, &c.extra);
+    set_text(window, EXISTING_CACHE, c.build().map_or("", |b| &b.cache));
     with(|s| s.choices = c);
-    again(window);
+    refresh_cache(window);
 }
 
-fn browse(window: HWND) {
-    let mut file = vec![0u16; 1024];
-    let filter = wide(&format!("The game ({TITLE})\0{TITLE}\0Programs\0*.exe\0"));
+fn pick_exe(window: HWND, name: &str) -> Option<String> {
+    let mut file = vec![0u16; 32768];
+    let filter = wide(&format!("{name}\0{name}\0"));
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: window,
@@ -2331,9 +2604,15 @@ fn browse(window: HWND) {
         ..Default::default()
     };
     // SAFETY: a filled description whose buffers outlive the call.
-    if unsafe { GetOpenFileNameW(&mut dialog) } != 0 {
-        let n = file.iter().position(|&c| c == 0).unwrap_or(0);
-        let picked = String::from_utf16_lossy(&file[..n]);
+    if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+        return None;
+    }
+    let n = file.iter().position(|&c| c == 0)?;
+    Some(String::from_utf16_lossy(&file[..n]))
+}
+
+fn browse(window: HWND) {
+    if let Some(picked) = pick_exe(window, TITLE) {
         set_text(window, EXE, &picked);
         with(|s| {
             s.choices.exe = picked;
@@ -2341,8 +2620,95 @@ fn browse(window: HWND) {
                 s.status = "Ready.".to_owned();
             }
         });
-        again(window);
+        refresh_cache(window);
     }
+}
+
+fn build_menu(window: HWND, widget: &Widget) {
+    let mut c = chosen(window);
+    let current = with(|s| s.current.clone()).unwrap_or_default();
+    let add = c.builds.len() + 1;
+    let remove = add + 1;
+    // SAFETY: a temporary popup menu with strings copied by AppendMenuW.
+    let command = unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        for (i, build) in c.builds.iter().enumerate() {
+            let name = build.name(&current).replace('&', "&&");
+            let label = format!("{name}  ({})", build.exe.replace('&', "&&"));
+            let flags = if same_path(&build.exe, &c.selected_build) {
+                MF_CHECKED
+            } else {
+                0
+            };
+            AppendMenuW(menu, MF_STRING | flags, i + 1, wide(&label).as_ptr());
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, add, wide("Add build...").as_ptr());
+        if c.build().is_some_and(|build| !build.discovered(&current)) {
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                remove,
+                wide("Remove selected build").as_ptr(),
+            );
+        }
+        let mut at = POINT {
+            x: px(widget.at[0]),
+            y: px(widget.at[1] + widget.at[3]),
+        };
+        ClientToScreen(window, &mut at);
+        let command = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY,
+            at.x,
+            at.y,
+            0,
+            window,
+            null(),
+        );
+        DestroyMenu(menu);
+        command as usize
+    };
+    if command == add {
+        let Some(exe) = pick_exe(window, "valhalla.exe") else {
+            return;
+        };
+        if !Path::new(&exe)
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("valhalla.exe"))
+        {
+            return say(window, "Select a valhalla.exe build.");
+        }
+        if !c.builds.iter().any(|b| same_path(&b.exe, &exe)) {
+            c.builds.push(Build {
+                exe: exe.clone(),
+                cache: String::new(),
+            });
+        }
+        c.selected_build = exe;
+    } else if command == remove {
+        c.builds.retain(|b| !same_path(&b.exe, &c.selected_build));
+        c.selected_build = current;
+    } else if let Some(build) = command.checked_sub(1).and_then(|i| c.builds.get(i)) {
+        c.selected_build = build.exe.clone();
+    } else {
+        return;
+    }
+    with(|s| {
+        s.cache = None;
+        s.capabilities = None;
+    });
+    save_build_choices(window, c);
+}
+
+fn save_build_choices(window: HWND, c: Choices) {
+    if let Err(error) = keep(&c) {
+        say(window, &format!("Could not save build settings: {error:#}"));
+    }
+    show(window, c);
 }
 
 /// The visible widget at `(x, y)` (96-DPI logical coordinates) for `tab`.
@@ -2356,7 +2722,7 @@ fn under(tab: Tab, x: i32, y: i32) -> Option<usize> {
 
 fn pressed(window: HWND, n: usize, x: i32, back: bool) {
     let w = &WIDGETS[n];
-    if !with(|s| usable(w.what, s.progress.is_some())).unwrap_or(false) {
+    if !with(|s| usable(w.what, s)).unwrap_or(false) {
         return;
     }
     match w.kind {
@@ -2381,6 +2747,7 @@ fn pressed(window: HWND, n: usize, x: i32, back: bool) {
             }
             return;
         }
+        Kind::BuildPicker => return build_menu(window, w),
         Kind::HomePill => {
             let missing = with(|s| !game_path(&s.choices).is_file()).unwrap_or(false);
             if missing {
@@ -2439,12 +2806,39 @@ fn pressed(window: HWND, n: usize, x: i32, back: bool) {
         }
         Kind::Button => act(window, w.what),
     }
+    if matches!(w.kind, Kind::Step | Kind::Switch) {
+        refresh_cache(window);
+    }
     again(window);
 }
 
 fn act(window: HWND, what: What) {
     let jobs = match what {
         What::Browse => return browse(window),
+        What::ApplyCache => {
+            let mut c = chosen(window);
+            let folder = text(window, EXISTING_CACHE);
+            let folder = folder.trim().trim_matches('"');
+            if !folder.is_empty() {
+                let expanded = super::expand(folder);
+                let path = Path::new(&expanded);
+                if !path.is_absolute() || !path.is_dir() {
+                    return say(
+                        window,
+                        "Enter an existing absolute cache folder, or leave the field empty.",
+                    );
+                }
+                if let Err(error) = victory_core::ensure_outside_repo(path) {
+                    return say(window, &format!("{error:#}"));
+                }
+            }
+            if let Some(build) = c.build_mut() {
+                build.cache = folder.to_owned();
+                with(|s| s.cache = None);
+                save_build_choices(window, c);
+            }
+            return;
+        }
         What::Defaults => {
             let c = chosen(window);
             let mut defaults = Choices::default();
@@ -2452,6 +2846,8 @@ fn act(window: HWND, what: What) {
             defaults.root = c.root;
             defaults.log_dir = c.log_dir;
             defaults.keep_old = c.keep_old;
+            defaults.builds = c.builds;
+            defaults.selected_build = c.selected_build;
             show(window, defaults);
             return;
         }
@@ -2491,12 +2887,11 @@ fn act(window: HWND, what: What) {
     if let Err(e) = keep(&c) {
         say(window, &format!("The settings could not be saved: {e:#}"));
     }
-    if let Some(cache) = with(|s| s.cache.dir.clone()) {
-        start(window, jobs, c, cache);
-        // SAFETY: edit controls of our window.
-        unsafe {
-            EnableWindow(GetDlgItem(window, EXE), 0);
-            EnableWindow(GetDlgItem(window, EXTRA), 0);
+    start(window, jobs, c);
+    // SAFETY: edit controls of our window.
+    unsafe {
+        for id in [EXE, EXTRA, EXISTING_CACHE] {
+            EnableWindow(GetDlgItem(window, id), 0);
         }
     }
 }
@@ -2583,7 +2978,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                         if w.what == What::StatusArea && s.progress.is_some() {
                             return false;
                         }
-                        usable(w.what, s.progress.is_some())
+                        usable(w.what, s)
                     })
                 })
                 .unwrap_or(false)
@@ -2612,8 +3007,26 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             if id == EXE {
                 let exe = text(window, EXE);
                 with(|s| s.choices.exe = exe.trim().trim_matches('"').to_owned());
-                again(window);
+                refresh_cache(window);
+            } else if id == EXTRA {
+                let extra = text(window, EXTRA);
+                with(|s| s.choices.extra = extra.trim().to_owned());
+                refresh_cache(window);
             }
+            0
+        }
+        WM_TIMER if w == CACHE_TIMER => {
+            // SAFETY: our window's coalescing timer.
+            unsafe { KillTimer(window, CACHE_TIMER) };
+            inspect_cache(window);
+            0
+        }
+        CACHE_UPDATED => {
+            if w != 0 {
+                // SAFETY: retry once the preceding check has completed.
+                unsafe { SetTimer(window, CACHE_TIMER, 350, None) };
+            }
+            again(window);
             0
         }
         WM_KEYDOWN if w == usize::from(VK_RETURN) => {
@@ -2665,11 +3078,13 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             BUSY.store(false, Ordering::Release);
             // SAFETY: our window.
             unsafe {
-                EnableWindow(GetDlgItem(window, EXE), 1);
-                EnableWindow(GetDlgItem(window, EXTRA), 1);
+                for id in [EXE, EXTRA, EXISTING_CACHE] {
+                    EnableWindow(GetDlgItem(window, id), 1);
+                }
                 ShowWindow(window, SW_SHOW);
                 SetForegroundWindow(window);
             }
+            refresh_cache(window);
             match code {
                 0 => status(
                     window,
@@ -2721,10 +3136,16 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
     }
 }
 
-/// The two editable fields (shown only on the tab that owns them).
+/// The editable fields (shown only on the tab that owns them).
 fn edits(window: HWND) {
     for (id, [x, y, w, h], size, hint) in [
         (EXE, [54, 117, 494, 18], 14, "game_scarlett_master.exe"),
+        (
+            EXISTING_CACHE,
+            [54, 228, 494, 18],
+            13,
+            "Automatic per-build cache",
+        ),
         (
             EXTRA,
             [54, 474, 616, 18],
@@ -2772,7 +3193,7 @@ fn edits(window: HWND) {
 }
 
 /// Shows the launcher until it is closed.
-pub(super) fn run(first: Choices, cache: Cache) -> Result<()> {
+pub(super) fn run(first: Choices, current: String) -> Result<()> {
     let mut processes = [0u32; 4];
     let mut token = 0;
     let startup = GdiplusStartupInput {
@@ -2803,7 +3224,13 @@ pub(super) fn run(first: Choices, cache: Cache) -> Result<()> {
         hot: None,
         selected: None,
         status: ready.to_owned(),
-        cache,
+        current,
+        cache: None,
+        capabilities: None,
+        counts: None,
+        cache_error: None,
+        cache_revision: 0,
+        checking_cache: false,
         progress_window: 0,
         progress: None,
     });
@@ -2861,7 +3288,15 @@ pub(super) fn run(first: Choices, cache: Cache) -> Result<()> {
                 && (message.wParam == usize::from(VK_RETURN)
                     || message.wParam == usize::from(VK_ESCAPE))
             {
-                SendMessageW(window, WM_KEYDOWN, message.wParam, message.lParam);
+                if message.wParam == usize::from(VK_RETURN)
+                    && message.hwnd == GetDlgItem(window, EXISTING_CACHE)
+                {
+                    if with(|s| usable(What::ApplyCache, s)).unwrap_or(false) {
+                        act(window, What::ApplyCache);
+                    }
+                } else {
+                    SendMessageW(window, WM_KEYDOWN, message.wParam, message.lParam);
+                }
                 continue;
             }
             TranslateMessage(&message);
@@ -2948,6 +3383,12 @@ mod tests {
         let mut sample = Choices::default();
         sample.exe = r"C:\Games\GTA6\game_scarlett_master.exe".into();
 
+        sample.selected_build = r"C:\Valhalla\target\diag\valhalla.exe".into();
+        sample.builds.push(Build {
+            exe: sample.selected_build.clone(),
+            cache: String::new(),
+        });
+
         for tab in Tab::ALL {
             let state = State {
                 choices: sample.clone(),
@@ -2955,12 +3396,30 @@ mod tests {
                 hot: None,
                 selected: first_inspectable(tab),
                 status: "Ready.".into(),
-                cache: Cache {
+                current: r"C:\Valhalla\target\diag\valhalla.exe".into(),
+                capabilities: Some(Capabilities {
+                    shaders: true,
+                    warm_used: true,
+                    warm_all: true,
+                    ..Capabilities::default()
+                }),
+                counts: Some(Counts {
+                    translated: 15_175,
+                    shaders: 15_175,
+                    warmed: 1_280,
+                    used: 2_000,
+                    warm_missing: 720,
+                    approx: false,
+                }),
+                cache_error: None,
+                cache_revision: 0,
+                checking_cache: false,
+                cache: Some(Cache {
                     dir: PathBuf::new(),
                     id: "0123456789abcdef".into(),
                     freed: 124_000_000,
                     prune_failures: 0,
-                },
+                }),
                 progress_window: 0,
                 progress: None,
             };
@@ -3017,12 +3476,30 @@ mod tests {
                 hot: None,
                 selected: first_inspectable(Tab::Tools),
                 status: "Ready.".into(),
-                cache: Cache {
+                current: r"C:\Valhalla\target\diag\valhalla.exe".into(),
+                capabilities: Some(Capabilities {
+                    shaders: true,
+                    warm_used: true,
+                    warm_all: true,
+                    ..Capabilities::default()
+                }),
+                counts: Some(Counts {
+                    translated: 15_175,
+                    shaders: 15_175,
+                    warmed: 1_280,
+                    used: 2_000,
+                    warm_missing: 720,
+                    approx: false,
+                }),
+                cache_error: None,
+                cache_revision: 0,
+                checking_cache: false,
+                cache: Some(Cache {
                     dir: PathBuf::new(),
                     id: "0123456789abcdef".into(),
                     freed: 124_000_000,
                     prune_failures: 0,
-                },
+                }),
                 progress_window: 0,
                 progress: None,
             },
@@ -3032,12 +3509,30 @@ mod tests {
                 hot: None,
                 selected: None,
                 status: "Warming the pipelines you have used ...".into(),
-                cache: Cache {
+                current: r"C:\Valhalla\target\diag\valhalla.exe".into(),
+                capabilities: Some(Capabilities {
+                    shaders: true,
+                    warm_used: true,
+                    warm_all: true,
+                    ..Capabilities::default()
+                }),
+                counts: Some(Counts {
+                    translated: 15_175,
+                    shaders: 15_175,
+                    warmed: 1_280,
+                    used: 2_000,
+                    warm_missing: 720,
+                    approx: false,
+                }),
+                cache_error: None,
+                cache_revision: 0,
+                checking_cache: false,
+                cache: Some(Cache {
                     dir: PathBuf::new(),
                     id: "0123456789abcdef".into(),
                     freed: 124_000_000,
                     prune_failures: 0,
-                },
+                }),
                 progress_window: 0,
                 progress: Some(Progress {
                     step: 2,

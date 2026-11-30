@@ -180,6 +180,14 @@ enum Command {
         #[arg(long, value_name = "INI")]
         import: Option<PathBuf>,
     },
+    #[cfg(windows)]
+    #[command(hide = true)]
+    LauncherStatus {
+        game_dir: PathBuf,
+        cache: PathBuf,
+        #[arg(long)]
+        approx: bool,
+    },
     /// Show the resolved configuration and check it.
     Config,
 }
@@ -268,6 +276,12 @@ fn main() -> Result<()> {
             Some(path) => launcher::import(&path),
             None => launcher::run(),
         },
+        #[cfg(windows)]
+        Command::LauncherStatus {
+            game_dir,
+            cache,
+            approx,
+        } => launcher::report_status(&game_dir, &cache, approx),
         Command::Config => show_config(),
     }
 }

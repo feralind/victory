@@ -1,5 +1,6 @@
 //! Build-specific launcher caches and migration of warmable title inputs.
 
+use std::collections::HashSet;
 use std::fs::{self, File, Metadata};
 use std::io::ErrorKind;
 use std::os::windows::fs::MetadataExt;
@@ -12,6 +13,7 @@ const PREFIX: &str = "cache-build-";
 const PRUNE_PENDING: &str = ".prune-pending";
 const REPARSE_POINT: u32 = 0x400;
 
+#[derive(Clone)]
 pub(super) struct Cache {
     pub(super) dir: PathBuf,
     pub(super) id: String,
@@ -20,7 +22,24 @@ pub(super) struct Cache {
 }
 
 impl Cache {
-    pub(super) fn open(home: &Path, id: String, keep: bool, legacy: Option<&Path>) -> Result<Self> {
+    pub(super) fn existing(dir: PathBuf, id: String) -> Result<Self> {
+        victory_core::ensure_outside_repo(&dir)?;
+        fs::create_dir_all(&dir)?;
+        Ok(Self {
+            dir,
+            id,
+            freed: 0,
+            prune_failures: 0,
+        })
+    }
+
+    pub(super) fn open(
+        home: &Path,
+        id: String,
+        keep: bool,
+        legacy: Option<&Path>,
+        listed: &HashSet<String>,
+    ) -> Result<Self> {
         anyhow::ensure!(valid_id(&id), "invalid cache build ID");
         let home = home.canonicalize()?;
         let dir = home.join(format!("{PREFIX}{id}"));
@@ -81,6 +100,14 @@ impl Cache {
         if metadata(&pending)?.is_some() {
             if !keep {
                 for path in old_builds(&home, &cache.dir)? {
+                    if path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .and_then(|s| s.strip_prefix(PREFIX))
+                        .is_some_and(|id| listed.contains(id))
+                    {
+                        continue;
+                    }
                     let bytes = bytes_in(&path);
                     if plain_dir(&path).unwrap_or(false) && fs::remove_dir_all(path).is_ok() {
                         cache.freed += bytes;
@@ -232,7 +259,7 @@ mod tests {
         fs::write(old.join("shaders/foo.dxil"), b"abc")?;
         let old_bytes = bytes_in(&old);
 
-        let cache = Cache::open(home, NEW.into(), false, None)?;
+        let cache = Cache::open(home, NEW.into(), false, None, &HashSet::new())?;
         assert_eq!(cache.freed, old_bytes);
         assert_eq!(cache.prune_failures, 0);
         assert!(!old.exists());
@@ -255,6 +282,31 @@ mod tests {
     }
 
     #[test]
+    fn pruning_protects_every_listed_build() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path();
+        let mut listed = HashSet::new();
+        for (i, bytes) in [b"first", b"other"].iter().enumerate() {
+            let exe = home.join(format!("build-{i}.exe"));
+            fs::write(&exe, bytes)?;
+            let id = build_id(&exe)?;
+            fs::create_dir(home.join(format!("{PREFIX}{id}")))?;
+            listed.insert(id);
+        }
+        let stale = home.join(format!("{PREFIX}{OLD}"));
+        let handwritten = home.join("cache-slaktarn");
+        fs::create_dir(&stale)?;
+        fs::create_dir(&handwritten)?;
+        Cache::open(home, NEW.into(), false, None, &listed)?;
+        for id in listed {
+            assert!(home.join(format!("{PREFIX}{id}")).is_dir());
+        }
+        assert!(!stale.exists());
+        assert!(handwritten.is_dir());
+        Ok(())
+    }
+
+    #[test]
     fn rotation_respects_keep_and_skips_an_existing_build() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let home = temp.path();
@@ -266,8 +318,11 @@ mod tests {
             legacy.join("pipelines/early-pipelines.txt"),
             format!("{USED}\n"),
         )?;
-        assert_eq!(Cache::open(home, NEW.into(), true, Some(&legacy))?.freed, 0);
-        let cache = Cache::open(home, NEW.into(), false, None)?;
+        assert_eq!(
+            Cache::open(home, NEW.into(), true, Some(&legacy), &HashSet::new())?.freed,
+            0
+        );
+        let cache = Cache::open(home, NEW.into(), false, None, &HashSet::new())?;
         assert!(old.exists());
         assert!(legacy.exists());
         assert_eq!(

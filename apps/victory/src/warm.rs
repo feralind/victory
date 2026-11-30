@@ -43,6 +43,34 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     warm(&dir, &known::fingerprint(), jobs, limit, again, used, progress, start_worker)
 }
 
+pub(crate) fn cache_fingerprint() -> String {
+    let fingerprint = known::fingerprint();
+    if known::warm_library() {
+        format!("library-{fingerprint}")
+    } else {
+        fingerprint
+    }
+}
+
+/// Old "<fingerprint> <key>" records included refusals. Only explicit
+/// outcomes count, and a later attempt supersedes an earlier one.
+pub(crate) fn made_history<'a>(
+    records: &'a str,
+    fingerprint: &str,
+) -> HashMap<&'a str, (bool, usize)> {
+    let mut history = HashMap::new();
+    for (attempt, line) in records.lines().enumerate() {
+        let mut fields = line.split(' ');
+        if fields.next() == Some(fingerprint)
+            && let (Some(status @ ("made" | "refused")), Some(key), None) =
+                (fields.next(), fields.next(), fields.next())
+        {
+            history.insert(key, (status == "made", attempt));
+        }
+    }
+    history
+}
+
 fn warm(
     dir: &Path,
     fingerprint: &str,
@@ -63,18 +91,7 @@ fn warm(
     let bad_file = dir.join("warm-bad.txt");
     let keys = known::keys(dir);
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
-    // Old "<fingerprint> <key>" records included refusals. Only explicit
-    // outcomes count, and a later --again attempt supersedes an earlier one.
-    let mut history = HashMap::new();
-    for (attempt, line) in listed.lines().enumerate() {
-        let mut fields = line.split(' ');
-        if fields.next() == Some(fingerprint.as_str())
-            && let (Some(status @ ("made" | "refused")), Some(key), None) =
-                (fields.next(), fields.next(), fields.next())
-        {
-            history.insert(key, (status == "made", attempt));
-        }
-    }
+    let history = made_history(&listed, &fingerprint);
     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
     let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();

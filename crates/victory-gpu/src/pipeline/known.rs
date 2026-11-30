@@ -255,6 +255,16 @@ pub fn keys(dir: &Path) -> Vec<String> {
     all
 }
 
+/// Which title pipeline keys were recorded as used.
+pub fn used_keys(dir: &Path) -> HashSet<String> {
+    std::fs::read_to_string(dir.join(super::library::EARLY_FILE))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| parse_key(line).is_some())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Seeds a fresh build with previously used title inputs for offline warming.
 /// The book contains the game's pipeline descriptions and raw shader containers.
 pub fn carry_used(sources: &[PathBuf], dest: &Path) -> std::io::Result<usize> {
@@ -378,6 +388,11 @@ pub fn warm_library() -> bool {
 
 pub fn open_warm_library(dir: PathBuf) -> anyhow::Result<std::fs::File> {
     super::library::open_warm(dir)
+}
+
+/// Whether a checkpoint exists in the live cache format for these settings.
+pub fn warm_checkpoint_exists(dir: &Path) -> bool {
+    super::library::has_checkpoint(dir)
 }
 
 pub fn save_warm_library() -> anyhow::Result<()> {
