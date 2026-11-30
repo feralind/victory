@@ -178,6 +178,66 @@ pub(super) unsafe fn again(
     }
 }
 
+/// Enable the recorder's vkd3d-proton command-list compatibility fix.
+pub(super) fn bare_lists() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UP_RECORDER_VTABLES").is_some_and(|v| v == "1"))
+}
+
+/// Runs `f` with each of `objects` that points at a shim of ours pointing at
+/// its own table, and at its shim again after (unless something gave it
+/// another table meanwhile). vkd3d-proton knows a command list by its table:
+/// `ExecuteCommandLists` and `ExecuteBundle` take a list with another for
+/// none, and the recorder's first submission ended in an access violation in
+/// its `d3d12core.dll` (issue 6 of the public repository, whose reporter
+/// found it and this way out).
+///
+/// # Safety
+/// Live COM objects, which no other thread calls while `f` runs.
+pub(super) unsafe fn bare<R>(objects: &[*mut c_void], f: impl FnOnce() -> R) -> R {
+    if !bare_lists() {
+        return f();
+    }
+    /// The objects made bare: object, its shim's table, its own.
+    struct Bare(Vec<(*mut c_void, usize, usize)>);
+    impl Drop for Bare {
+        fn drop(&mut self) {
+            for &(object, shim_table, own) in &self.0 {
+                // SAFETY: as `bare`'s caller says; only an object that still
+                // points at its own table is changed.
+                unsafe {
+                    if table(object) == own {
+                        object.cast::<usize>().write(shim_table);
+                    }
+                }
+            }
+        }
+    }
+    let mut made_bare = Bare(Vec::new());
+    {
+        let made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        for &object in objects.iter().filter(|o| !o.is_null()) {
+            // SAFETY: as above.
+            unsafe {
+                let at = table(object);
+                if made.contains(&at) {
+                    let own = (*shim(object)).orig as usize;
+                    object.cast::<usize>().write(own);
+                    made_bare.0.push((object, at, own));
+                }
+            }
+        }
+    }
+    // (`MADE` is not held: `f` may make shims.)
+    f()
+}
+
+/// Counts a call of a method the recorder does not record, as [`noted`]
+/// does, for one whose entry is not [`noted`].
+pub(super) fn note_call(class: usize, slot: usize) {
+    COUNTS[class * SLOTS + slot].fetch_add(1, Ordering::Relaxed);
+}
+
 /// Gives the object its own table back, if it points at a shim of ours
 /// (tests).
 ///
