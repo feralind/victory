@@ -87,6 +87,10 @@ pub(crate) struct Parts<'a> {
     pub mesh_stride: u32,
 }
 
+#[path = "particles.rs"]
+mod particles;
+pub(super) use particles::lower_container;
+
 enum Stop {
     /// A phi whose incoming value has no DXIL form was read: redo with it missing.
     Retry(Value, Why),
@@ -98,7 +102,7 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 }
 
 pub(super) fn lower_with_unzoned_probes(parts: &Parts) -> Result<Lowered, ShaderError> {
-    lower_program(parts, counted_in_threads(parts), true)
+    lower_program(parts, counted_in_threads(parts), true, None)
 }
 
 /// Whether the title dispatches the program by a count of threads whose last
@@ -122,13 +126,19 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
 /// bc3cd4b0, which does so for two of the programs by their digests).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
-    lower_program(parts, counted, false)
+    lower_program(parts, counted, false, None)
 }
 
-fn lower_program(parts: &Parts, counted: bool, unzoned_probes: bool) -> Result<Lowered, ShaderError> {
+fn lower_with_particles(parts: &Parts, counted: bool, knee: Option<f32>) -> Result<Lowered, ShaderError> {
+    lower_program(parts, counted, false, knee)
+}
+
+fn lower_program(parts: &Parts, counted: bool, unzoned_probes: bool, knee: Option<f32>) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad, unzoned_probes).run(counted) {
+        let mut lower = Lower::new(parts, &bad, unzoned_probes);
+        lower.particle_knee = knee;
+        match lower.run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -416,6 +426,9 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    particle_knee: Option<f32>,
+    small_particle_weight: Option<V>,
+    particle_source_scale: Option<(usize, V)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// Loop headers whose back edge only counts: their limit is kept at an exit branch every
@@ -2333,6 +2346,9 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            particle_knee: None,
+            small_particle_weight: None,
+            particle_source_scale: None,
             abort: None,
             counted_only: HashSet::new(),
             forced_exits: HashMap::new(),
@@ -3114,6 +3130,9 @@ impl<'a> Lower<'a> {
                 },
             };
             self.vals.insert(v, val);
+        }
+        if self.particle_knee.is_some() {
+            self.small_particle_weight = Some(self.particle_footprint().map_err(|why| unsupported(0, why))?);
         }
         Ok(())
     }
@@ -13441,6 +13460,7 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        let particle = self.particle_export(b, &e)?;
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -13474,6 +13494,7 @@ impl<'a> Lower<'a> {
                 _ => (".i32", x),
             };
             let x = if target { self.nan_guard(x) } else { x };
+            let x = if col < 3 && suffix == ".f32" { self.particle_value(particle, x) } else { x };
             let mut args = vec![
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),

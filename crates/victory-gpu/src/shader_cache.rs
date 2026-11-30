@@ -97,7 +97,14 @@ fn build() -> [u8; 32] {
             );
         }
         let mut bytes = if keyed_by_source() {
-            SOURCE.as_bytes().to_vec()
+            // The opt-in particle port can reuse the preceding build's
+            // source-keyed entries when its translator is disabled.
+            let source = if victory_shader::emit::particle_knee().is_none() {
+                env!("VICTORY_TRANSLATOR_WITHOUT_PARTICLE_KNEE")
+            } else {
+                SOURCE
+            };
+            source.as_bytes().to_vec()
         } else {
             format!("version {}", victory_shader::TRANSLATOR_VERSION).into_bytes()
         };
@@ -154,6 +161,10 @@ fn build() -> [u8; 32] {
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
+    if let Some(knee) = victory_shader::emit::particle_knee() {
+        hash.update(b"VICTORY_PARTICLE_KNEE");
+        hash.update(&knee.to_bits().to_le_bytes());
+    }
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
