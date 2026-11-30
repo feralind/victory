@@ -2800,6 +2800,8 @@ impl State {
             host.texture_slots_waiting(frame);
         }
         let baking = crate::texture::BAKING.get();
+        let staged_baseline = crate::texture::indexed_write_baseline();
+        let bake_news = (baking && staged_baseline).then(|| host.texture_news().0);
         let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
@@ -2954,6 +2956,10 @@ impl State {
                         }
                     }
                 }
+                // Take the cold baseline before testing the live one, so
+                // a write in between cannot become the new baseline unnoticed.
+                let cold = (staged_baseline && was_live && looks >= LIVE_LOOKS)
+                    .then(|| crate::texture::fingerprint(at, len));
                 let sampled_same = print != 0 && crate::texture::fingerprint_for(at, len, was_live) == print;
                 if snapshot.is_some() && print != 0 && !sampled_same {
                     stats[1].fetch_add(1, Ordering::Relaxed);
@@ -2978,7 +2984,7 @@ impl State {
                                 index, write, next, (at, len), print, looks, uploaded, true, false,
                             );
                         } else {
-                            let print = crate::texture::fingerprint(at, len);
+                            let print = cold.unwrap_or_else(|| crate::texture::fingerprint(at, len));
                             let next = frame + RECHECK_FRAMES[1];
                             host.texture_slot_recheck(
                                 index, write, next, (at, len), print, 1, uploaded, false, false,
@@ -3260,6 +3266,10 @@ impl State {
             {
                 crate::watch::arm_indexed_texture(at as usize, len as usize);
             }
+            let before = (staged_baseline && !tabled && partly.is_none() && heap_recheck())
+                .then(|| crate::texture::title_span(resource, first))
+                .flatten()
+                .map(|(at, len)| crate::texture::fingerprint_for(at, len, live));
             let same = !tabled && crate::texture::unchanged(resource, first);
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
@@ -3280,7 +3290,7 @@ impl State {
                 let memory = if again.is_none() && heap_recheck() { crate::texture::title_span(resource, first) } else { None };
                 match memory {
                     Some((at, len)) => {
-                        let print = crate::texture::fingerprint_for(at, len, live);
+                        let print = before.unwrap_or_else(|| crate::texture::fingerprint_for(at, len, live));
                         // (All the same after the guards' word: where it was.)
                         let (looks, wait) = by_guards.unwrap_or((0, again_in));
                         if by_guards.is_some() {
@@ -3411,7 +3421,17 @@ impl State {
             // streamed texture of the heap held a staging buffer of its full
             // size for good.)
             let memory = if again.is_none() && heap_recheck() {
-                crate::texture::staged_memory(resource)
+                crate::texture::staged_memory(resource).or_else(|| {
+                    // Another slot may already have recorded the upload.
+                    // Keep looking at this slot even when there is no staging
+                    // buffer of its own to use as the first baseline.
+                    if staged_baseline && !crate::texture::host_wrote(resource as usize)
+                        && crate::resource::alias_of(resource).is_none()
+                    {
+                        return crate::texture::title_span(resource, first).map(|span| (span, None));
+                    }
+                    None
+                })
             } else {
                 None
             };
@@ -3437,7 +3457,10 @@ impl State {
                     host.texture_slot_snapshot(index, write, frame, at, live, snapshot);
                 }
                 Some(((at, len), None)) => {
-                    let print = crate::texture::fingerprint_for(at, len, live);
+                    // A fingerprint after the staging read can describe
+                    // bytes that never reached the GPU. Force a comparison
+                    // against the host copy when the baseline is unknown.
+                    let print = if staged_baseline { 0 } else { crate::texture::fingerprint_for(at, len, live) };
                     host.texture_slot_recheck(
                         index, write, frame + again_in, (at, len), print, 0, frame, live, true,
                     );
@@ -3446,7 +3469,7 @@ impl State {
             }
         }
         if baking && served {
-            BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
+            BAKE_SERVED.store(bake_news.unwrap_or_else(|| host.texture_news().0) + 1, Ordering::Relaxed);
         }
     }
 

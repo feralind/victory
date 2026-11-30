@@ -1759,6 +1759,12 @@ pub(crate) fn staged_memory(resource: This) -> Option<((u64, u64), Option<Arc<Up
     Some(((at as u64, len as u64), staging.snapshot.clone()))
 }
 
+/// Compare indexed uploads with the bytes staged for them (upstream 69902468).
+pub(crate) fn indexed_write_baseline() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UP_TEXTURE_WRITE_BASELINE").is_some_and(|v| v == "1"))
+}
+
 /// VICTORY_TEXTURE_COMPLETED_WRITES=1 tracks XG completions and uses a
 /// staged snapshot as the first indexed-texture recheck baseline. Default off.
 pub fn completed_writes() -> bool {
@@ -2217,7 +2223,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         shape: desc.shape(),
         memory,
         last: Mutex::default(),
-        snapshot: (completed_writes() && once() && !on_demand && PICKING.get().is_some())
+        snapshot: ((completed_writes() || indexed_write_baseline()) && once() && !on_demand && PICKING.get().is_some())
             .then(|| Arc::new(UploadSnapshot::new())),
         dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),
