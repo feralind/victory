@@ -29,6 +29,8 @@ const XMEM_DEFAULTS: &[(&str, &str)] = &[
     // Research fixes: null CBV clears its slot (Marvisak 78ed12e), exact SCC (VKtory 756afbf).
     ("VICTORY_NULL_CBV", "1"),
     ("VICTORY_SCC_EXACT", "1"),
+    // fps: GPU-only write-combined output not copied back (hle-d3d12-amd 6ad8d0f).
+    ("VICTORY_WC_NO_BACK", "1"),
 ];
 
 const DEFAULTS: &[(&str, &str)] = &[
@@ -87,6 +89,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_AMBIENT_ALPHA", r"2"),
     ("VICTORY_NULL_CBV", r"1"),
     ("VICTORY_SCC_EXACT", r"1"),
+    ("VICTORY_WC_NO_BACK", r"1"),
     ("VICTORY_NO_ECOQOS", r"1"),
     ("VICTORY_CPU_SETS", r"1"),
     ("VICTORY_FG_SENT_AHEAD", r"1"),
@@ -661,6 +664,7 @@ mod tests {
             ("VICTORY_AMBIENT_ALPHA".into(), "2".into()),
             ("VICTORY_NULL_CBV".into(), "1".into()),
             ("VICTORY_SCC_EXACT".into(), "1".into()),
+            ("VICTORY_WC_NO_BACK".into(), "1".into()),
         ]);
         assert_eq!(Choices::from_ini(fixture).unwrap().environment(), expected);
 
@@ -711,6 +715,7 @@ mod tests {
                 ("VICTORY_AMBIENT_ALPHA".into(), "2".into()),
                 ("VICTORY_NULL_CBV".into(), "1".into()),
                 ("VICTORY_SCC_EXACT".into(), "1".into()),
+                ("VICTORY_WC_NO_BACK".into(), "1".into()),
             ])
         );
         assert_eq!(Choices::from_ini(&c.saved())?, c);
