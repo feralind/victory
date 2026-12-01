@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use victory_hle::known_pipelines as known;
 
+use crate::progress::{Line, Progress};
+
 /// Pipelines a process makes before another takes its place: the compiler's
 /// and the translations' memory goes with it.
 const AT_ONCE: usize = 40;
@@ -20,6 +22,8 @@ const LONGEST: Duration = Duration::from_secs(180);
 
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
+/// As in the reference warmer, a quick attempt is treated as a cache hit.
+const CACHED_MS: f64 = 100.0;
 
 fn prepare_empty_cache() -> bool {
     std::env::var_os("VICTORY_UP_PREPARE_EMPTY_CACHE").is_some_and(|v| v == "1")
@@ -192,16 +196,39 @@ fn check_shaders(
     Ok((found.into_inner(), title_covered && all_current.into_inner()))
 }
 
-pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
-    let dir = folder()?;
-    if let Some(these) = these {
-        return make(&dir, &these);
+#[derive(Default)]
+struct WarmProgress {
+    attempted: HashSet<usize>,
+    cached: usize,
+    compiled: usize,
+}
+
+impl WarmProgress {
+    fn record(&mut self, pipeline: usize, ms: Option<f64>) {
+        // A library worker may repeat a prefix after a failed checkpoint.
+        if self.attempted.insert(pipeline) && let Some(ms) = ms {
+            self.cached += usize::from(ms < CACHED_MS);
+            self.compiled += usize::from(ms >= CACHED_MS);
+        }
     }
+
+    fn line(&self, total: usize) -> Line {
+        Line::Warm { done: self.attempted.len(), total, cached: self.cached, compiled: self.compiled }
+    }
+}
+
+pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
+    if let Some(these) = these {
+        return make(&folder()?, &these);
+    }
+    let progress = Progress::new(WarmProgress::default().line(0));
+    let dir = folder()?;
     known::use_translations(dir.with_file_name("shaders"));
-    warm(&dir, &known::fingerprint(), jobs, limit, again, used, start_worker)
+    warm(&progress, &dir, &known::fingerprint(), jobs, limit, again, used, start_worker)
 }
 
 fn warm(
+    progress: &Progress,
     dir: &Path,
     fingerprint: &str,
     jobs: Option<usize>,
@@ -210,7 +237,6 @@ fn warm(
     used: bool,
     start_worker: impl Fn(&[usize], &std::fs::File) -> Result<Child> + Sync,
 ) -> Result<()> {
-    let began = Instant::now();
     if prepare_empty_cache() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
@@ -266,6 +292,8 @@ fn warm(
     if prepare_empty_cache() && keys.is_empty() {
         println!("no pipelines recorded yet: play once, then Prepare again");
     }
+    let reports = Mutex::new(WarmProgress::default());
+    progress.update(|| lock(&reports).line(all.len()));
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
@@ -275,11 +303,16 @@ fn warm(
     // error), the newest at the end.
     let log_file = dir.join("warm-log.txt");
     let log = std::fs::OpenOptions::new().create(true).append(true).open(&log_file)?;
-    run_batches(
+    let result = run_batches(
         &all,
         jobs,
         durable,
         |these| start_worker(these, &log),
+        |n, ms| {
+            let mut reports = lock(&reports);
+            reports.record(n, ms);
+            progress.update(|| reports.line(all.len()));
+        },
         |n, ms, there| {
             if ms >= SLOW_MS {
                 let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
@@ -294,7 +327,7 @@ fn warm(
             }
             let count = state.0.len();
             if count.is_multiple_of(1000) {
-                println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
+                println!("{count} of {}, {:.0} s", all.len(), progress.elapsed().as_secs_f64());
             }
             drop(state);
             let status = if there { "made" } else { "refused" };
@@ -305,14 +338,17 @@ fn warm(
             let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
             lock(&state).2 += 1;
         },
-    )?;
+    );
+    let reports = reports.into_inner().unwrap_or_else(|e| e.into_inner());
+    progress.finish(reports.line(all.len()));
+    result?;
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
     println!(
         "{} made in {:.0} s, {refused} have no host pipeline, {crashed} ended their process; ms per reported attempt: median {:.1}, p90 {:.1}, p99 {:.1}, most {:.0}, sum {:.0} s",
         times.len() - refused,
-        began.elapsed().as_secs_f64(),
+        progress.elapsed().as_secs_f64(),
         at(0.5),
         at(0.9),
         at(0.99),
@@ -330,6 +366,7 @@ fn run_batches(
     jobs: usize,
     durable: bool,
     start: impl Fn(&[usize]) -> Result<Child> + Sync,
+    report: impl Fn(usize, Option<f64>) + Sync,
     each: impl Fn(usize, f64, bool) + Sync,
     bad: impl Fn(usize, String) + Sync,
 ) -> Result<()> {
@@ -348,7 +385,7 @@ fn run_batches(
                         }
                         let outcome = start(&rest)
                             .context("could not start warm worker")
-                            .and_then(|process| child(process, durable, &each));
+                            .and_then(|process| child(process, durable, &report, &each));
                         match outcome {
                             Ok(Some((made, why))) => {
                                 if made >= rest.len() {
@@ -358,6 +395,7 @@ fn run_batches(
                                     }
                                     break;
                                 }
+                                report(rest[made], None);
                                 bad(rest[made], why);
                                 if durable {
                                     // The worker lost its uncheckpointed prefix. Retry it.
@@ -407,7 +445,12 @@ fn start_worker(these: &[usize], log: &std::fs::File) -> Result<Child> {
 }
 
 /// On abnormal exit, return the number of reports before the failure and the exit reason.
-fn child(mut process: Child, durable: bool, mut each: impl FnMut(usize, f64, bool)) -> Result<Option<(usize, String)>> {
+fn child(
+    mut process: Child,
+    durable: bool,
+    mut report: impl FnMut(usize, Option<f64>),
+    mut each: impl FnMut(usize, f64, bool),
+) -> Result<Option<(usize, String)>> {
     let Some(out) = process.stdout.take() else {
         let _ = process.kill();
         process.wait().context("warm worker stdout unavailable, failed to reap worker")?;
@@ -437,6 +480,8 @@ fn child(mut process: Child, durable: bool, mut each: impl FnMut(usize, f64, boo
                 && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse())
             {
                 made += 1;
+                // The parent can show attempts while the library is still being built.
+                report(n, Some(ms));
                 if durable {
                     pending.push((n, ms, there == "1"));
                 } else {
@@ -557,17 +602,18 @@ mod tests {
         std::fs::write(dir.join("early-pipelines.txt"), keys[..2].join("\n"))?;
         std::fs::write(dir.join("warm-done.txt"), format!("fp {}\nother made {}\n", keys[0], keys[1]))?;
 
+        let progress = Progress::new(WarmProgress::default().line(0));
         // Both keys refuse at first. A second refusal of key 0 must still
         // give key 1 its turn, and once key 1 succeeds only key 0 remains.
         for (key, made) in [(0, 0), (1, 0), (0, 0), (1, 1), (0, 1)] {
-            warm(dir, "fp", Some(1), Some(1), false, true, |batch, _log| {
+            warm(&progress, dir, "fp", Some(1), Some(1), false, true, |batch, _log| {
                 assert_eq!(batch, [key]);
                 fake_child(&format!("echo made {key} 1 {made}"), Stdio::piped())
             })?;
         }
         let records = std::fs::read_to_string(dir.join("warm-done.txt"))?;
         assert_eq!(records.lines().filter(|l| l.starts_with("fp made ")).count(), 2);
-        warm(dir, "fp", Some(1), None, false, true, |_, _| panic!("both used pipelines were made"))
+        warm(&progress, dir, "fp", Some(1), None, false, true, |_, _| panic!("both used pipelines were made"))
     }
 
     #[test]
@@ -585,6 +631,7 @@ mod tests {
                 starts.fetch_add(1, Ordering::Relaxed);
                 Ok(Command::new(&missing).spawn()?)
             },
+            |_, _| {},
             |n, _, _| lock(&done).push(n),
             |n, _| lock(&bad).push(n),
         );
@@ -603,6 +650,7 @@ mod tests {
             1,
             false,
             |_| fake_child("exit /b 0", Stdio::null()),
+            |_, _| {},
             |_, _, _| panic!("unexpected completion"),
             |_, _| panic!("unexpected bad pipeline"),
         )
@@ -623,6 +671,7 @@ mod tests {
                 [9] => fake_child("echo made 9 2.0 0", Stdio::piped()),
                 _ => panic!("unexpected batch {rest:?}"),
             },
+            |_, _| {},
             |n, ms, there| lock(&done).push((n, ms, there)),
             |n, why| lock(&bad).push((n, why)),
         )
@@ -636,6 +685,7 @@ mod tests {
 
     #[test]
     fn durable_batch_retries_an_uncheckpointed_prefix() {
+        let live = Mutex::new(Vec::new());
         let done = Mutex::new(Vec::new());
         let bad = Mutex::new(Vec::new());
         run_batches(
@@ -647,9 +697,14 @@ mod tests {
                 [7, 9] => fake_child("echo made 7 2.0 1&echo made 9 2.0 1", Stdio::piped()),
                 _ => panic!("unexpected batch {rest:?}"),
             },
+            |n, ms| {
+                assert!(lock(&done).is_empty());
+                lock(&live).push((n, ms));
+            },
             |n, ms, kept| lock(&done).push((n, ms, kept)),
             |n, _| lock(&bad).push(n),
         ).unwrap();
+        assert_eq!(*lock(&live), [(7, Some(3.5)), (8, None), (7, Some(2.0)), (9, Some(2.0))]);
         assert_eq!(*lock(&done), [(7, 2.0, true), (9, 2.0, true)]);
         assert_eq!(*lock(&bad), [8]);
     }
@@ -661,6 +716,7 @@ mod tests {
             1,
             true,
             |_| fake_child("echo made 7 2.0 1&exit /b 1", Stdio::piped()),
+            |_, _| {},
             |_, _, _| panic!("uncheckpointed pipeline reported as saved"),
             |_, _| panic!("checkpoint failure marked a pipeline bad"),
         ).unwrap_err();
@@ -684,6 +740,7 @@ mod tests {
                 }
                 fake_child(&format!("echo made {AT_ONCE} 1 1"), Stdio::piped())
             },
+            |_, _| {},
             |n, _, _| confirmed.send(n).unwrap(),
             |_, _| panic!("unexpected bad pipeline"),
         )

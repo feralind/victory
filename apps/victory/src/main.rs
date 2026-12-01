@@ -9,6 +9,7 @@ mod inspect;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
+mod progress;
 mod shader;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod title_patch;

@@ -17,6 +17,7 @@ use victory_shader::{
 };
 use victory_shader::{io, resource};
 
+use crate::progress::{Line, Progress};
 use crate::shader::{MAX_FILE, Source, scan::FileScan, sources};
 
 #[derive(Default)]
@@ -409,16 +410,28 @@ pub fn run(
 
 /// Every shader found into the cache runs translate from.
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf>) -> Result<()> {
+    let progress = Progress::new(Line::Shaders { files_done: 0, files_total: 0, shaders_done: 0 });
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let paths = crate::default_paths(paths)?;
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-    let started = std::time::Instant::now();
-    let seen = Mutex::new(HashSet::new());
+    let files_total = paths.iter()
+        .flat_map(walkdir::WalkDir::new)
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_file() && entry.metadata().is_ok_and(|meta| meta.len() <= MAX_FILE))
+        .count();
     let done = AtomicUsize::new(0);
+    let mut files_done = 0;
+    let report = |files_done| Line::Shaders {
+        files_done,
+        files_total,
+        shaders_done: done.load(Ordering::Relaxed),
+    };
+    let seen = Mutex::new(HashSet::new());
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
     let lines = Mutex::new(Vec::<String>::new());
+    progress.update(|| report(0));
     let mut scan = FileScan::new(MAX_FILE, false);
     for root in &paths {
         for (path, data) in scan.files(root) {
@@ -437,7 +450,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
                                 Ok(_) => {
                                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                                     if n.is_multiple_of(1000) {
-                                        println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
+                                        println!("{n} shaders in the cache, {:.0} s", progress.elapsed().as_secs_f64());
                                     }
                                 }
                                 Err(why) => {
@@ -450,10 +463,13 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
                                     failed.entry(why).or_insert((0, hex)).0 += 1;
                                 }
                             }
+                            progress.update(|| report(files_done));
                         }
                     });
                 }
             });
+            files_done += 1;
+            progress.update(|| report(files_done));
         }
     }
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -468,7 +484,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
         "{} shaders in the cache, {} do not translate, {:.0} s",
         done.load(Ordering::Relaxed),
         failed.values().map(|f| f.0).sum::<usize>(),
-        started.elapsed().as_secs_f64()
+        progress.elapsed().as_secs_f64()
     );
     let (stale, refreshed, changed) = victory_hle::modules::d3d12x::stale_shaders();
     if stale > 0 {
@@ -485,6 +501,12 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
         println!("  {n:>5}  {why}  (e.g. {hash})");
     }
     println!("{scan}");
+    // Count only files read by the scanner if a candidate disappeared or could not be read.
+    progress.finish(Line::Shaders {
+        files_done,
+        files_total: files_done,
+        shaders_done: done.load(Ordering::Relaxed),
+    });
     Ok(())
 }
 
