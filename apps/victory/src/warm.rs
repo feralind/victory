@@ -13,6 +13,8 @@ use anyhow::{Context, Result};
 use victory_hle::known_pipelines as known;
 
 use crate::progress::{Line, Progress};
+use crate::shader::{MAX_FILE, scan::FileScan};
+use crate::translate::visit_unique_sources;
 
 /// Pipelines a process makes before another takes its place: the compiler's
 /// and the translations' memory goes with it.
@@ -40,9 +42,9 @@ fn folder() -> Result<PathBuf> {
 
 #[derive(Default)]
 struct CacheStatus {
-    shaders_fresh: bool,
     shaders_any: bool,
     shaders_count: usize,
+    shaders_missing: usize,
     used_total: usize,
     used_missing: usize,
     known_total: usize,
@@ -86,26 +88,41 @@ impl CacheStatus {
 
     fn line(&self, fingerprint: Option<&str>) -> String {
         format!(
-            "CACHE_STATUS shaders_fresh={} shaders_any={} shaders_count={} used_total={} used_missing={} known_total={} known_missing={} fp={}",
-            u8::from(self.shaders_fresh),
+            "CACHE_STATUS shaders_fresh={} shaders_any={} shaders_count={} used_total={} used_missing={} known_total={} known_missing={} fp={} shaders_missing={}",
+            u8::from(self.shaders_missing == 0),
             u8::from(self.shaders_any),
             self.shaders_count,
             self.used_total,
             self.used_missing,
             self.known_total,
             self.known_missing,
-            fingerprint.unwrap_or("none")
+            fingerprint.unwrap_or("none"),
+            self.shaders_missing,
         )
     }
 }
 
-pub fn check(exe: Option<PathBuf>, console: Option<crate::Console>) -> Result<()> {
+pub fn check(title: Option<PathBuf>, console: Option<crate::Console>) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     let shaders = cfg.cache_dir.join("shaders");
     let pipelines = cfg.cache_dir.join("pipelines");
     victory_core::ensure_outside_repo(&shaders)?;
     victory_core::ensure_outside_repo(&pipelines)?;
-    let exe = exe.or_else(|| cfg.game_dir.map(|dir| dir.join("game_scarlett_master.exe")));
+    let paths = crate::default_paths(
+        title
+            .into_iter()
+            .map(|path| {
+                if path.is_file() {
+                    path.parent()
+                        .filter(|parent| !parent.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .to_path_buf()
+                } else {
+                    path
+                }
+            })
+            .collect(),
+    )?;
     victory_hle::console::set(match console.unwrap_or(crate::Console::SeriesX) {
         crate::Console::SeriesX => victory_hle::console::Console::SeriesX,
         crate::Console::SeriesS => victory_hle::console::Console::SeriesS,
@@ -125,16 +142,10 @@ pub fn check(exe: Option<PathBuf>, console: Option<crate::Console>) -> Result<()
     };
     let early = read_list("early-pipelines.txt")?;
     let history = read_list("warm-done.txt")?;
-    // The exact keys include host capabilities and the driver version. A
-    // cold cache has no records to match and needs no D3D12 device.
-    let fingerprint = (status.shaders_any || !history.is_empty())
-        .then(known::cache_probe)
-        .flatten();
-    if fingerprint.is_some() && status.shaders_any {
-        let (count, fresh) = check_shaders(exe.as_deref(), &shaders, &pipelines)?;
-        status.shaders_count = count;
-        status.shaders_fresh = fresh;
-    }
+    // Even a cold shader cache needs the host's translation settings to
+    // determine which containers can translate.
+    let fingerprint = known::cache_probe().filter(|_| status.shaders_any || !history.is_empty());
+    (status.shaders_count, status.shaders_missing) = check_shaders(&paths, &shaders);
     let fingerprint = fingerprint.as_deref();
     status.count_pipelines(
         &keys,
@@ -147,53 +158,30 @@ pub fn check(exe: Option<PathBuf>, console: Option<crate::Console>) -> Result<()
     Ok(())
 }
 
-/// Check the title's shader sources understood by the offline scanner and
-/// any extra containers the runtime recorded. A cache directory by itself
-/// cannot establish coverage: it can contain other titles or settings.
-fn check_shaders(
-    exe: Option<&Path>,
-    dir: &Path,
-    pipelines: &Path,
-) -> Result<(usize, bool)> {
+/// Count readable entries and successful translations `shaders` would have
+/// to make. On a miss or stale entry, the translator itself decides whether
+/// the container is supported. This does not open a writable cache.
+fn check_shaders(paths: &[PathBuf], dir: &Path) -> (usize, usize) {
     let seen = Mutex::new(HashSet::new());
     let found = AtomicUsize::new(0);
-    let all_current = AtomicBool::new(true);
-    let check = |bytes: &[u8]| {
-        if lock(&seen).insert(blake3::hash(bytes)) {
-            let hit = known::shader_cache_probe::find(dir, bytes);
-            found.fetch_add(usize::from(hit.is_some()), Ordering::Relaxed);
-            if hit != Some(true) {
-                all_current.store(false, Ordering::Relaxed);
-            }
-        }
-    };
-
-    if let Some(exe) = exe {
-        let archive = exe.with_file_name("shaders.rpf");
-        for path in std::iter::once(exe).chain(archive.is_file().then_some(archive.as_path())) {
-            let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-            let sources = crate::shader::sources(&bytes);
-            let threads = std::thread::available_parallelism().map_or(1, usize::from);
-            std::thread::scope(|scope| {
-                for batch in sources.chunks(sources.len().div_ceil(threads).max(1)) {
-                    let check = &check;
-                    let all_current = &all_current;
-                    scope.spawn(move || {
-                        for source in batch {
-                            if let Some(bytes) = source.bytes() {
-                                check(&bytes);
-                            } else {
-                                all_current.store(false, Ordering::Relaxed);
-                            }
-                        }
-                    });
+    let missing = AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(4, usize::from);
+    let mut scan = FileScan::new(MAX_FILE, false);
+    for root in paths {
+        for (_, data) in scan.files(root) {
+            visit_unique_sources(&data, threads, &seen, |_, bytes, _| {
+                let hit = known::shader_cache_probe::find(dir, bytes);
+                if hit.is_some() {
+                    found.fetch_add(1, Ordering::Relaxed);
+                }
+                if hit != Some(true) && victory_shader::emit::translate(bytes).is_ok() {
+                    missing.fetch_add(1, Ordering::Relaxed);
                 }
             });
         }
     }
-    let title_covered = !lock(&seen).is_empty();
-    known::visit_shaders(pipelines, check)?;
-    Ok((found.into_inner(), title_covered && all_current.into_inner()))
+    tracing::debug!("{scan}");
+    (found.into_inner(), missing.into_inner())
 }
 
 #[derive(Default)]
@@ -578,16 +566,19 @@ mod tests {
             .map(str::to_owned);
         let early = "made\r\nlibrary\nrefused\nold\nunknown\nmade\n";
         let history = "fp made made\nlibrary-fp made library\nlibrary-fp refused refused\nother made old\nfp legacy\n";
-        let mut status = CacheStatus { shaders_any: true, shaders_count: 4, ..Default::default() };
+        let mut status = CacheStatus { shaders_any: true, shaders_count: 4, shaders_missing: 2, ..Default::default() };
         status.count_pipelines(&keys, early, history, Some("fp"), true);
         assert_eq!(
             status.line(Some("fp")),
-            "CACHE_STATUS shaders_fresh=0 shaders_any=1 shaders_count=4 used_total=4 used_missing=1 known_total=6 known_missing=3 fp=fp",
+            "CACHE_STATUS shaders_fresh=0 shaders_any=1 shaders_count=4 used_total=4 used_missing=1 known_total=6 known_missing=3 fp=fp shaders_missing=2",
         );
 
         let mut status = CacheStatus::default();
         status.count_pipelines(&keys, early, history, Some("fp"), false);
-        assert_eq!((status.used_missing, status.known_missing), (2, 4));
+        assert_eq!(
+            status.line(None),
+            "CACHE_STATUS shaders_fresh=1 shaders_any=0 shaders_count=0 used_total=4 used_missing=2 known_total=6 known_missing=4 fp=none shaders_missing=0",
+        );
     }
 
     #[test]

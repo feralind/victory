@@ -408,6 +408,31 @@ pub fn run(
     Ok(())
 }
 
+/// Visit each unpackable container once across the files scanned by `shaders`.
+pub(crate) fn visit_unique_sources(
+    data: &[u8],
+    threads: usize,
+    seen: &Mutex<HashSet<blake3::Hash>>,
+    visit: impl Fn(&Source<'_>, &[u8], blake3::Hash) + Sync,
+) {
+    let jobs = sources(data);
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..threads.min(jobs.len()) {
+            let visit = &visit;
+            s.spawn(|| {
+                while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let Some(bytes) = job.bytes() else { continue };
+                    let hash = blake3::hash(&bytes);
+                    if lock(seen).insert(hash) {
+                        visit(job, &bytes, hash);
+                    }
+                }
+            });
+        }
+    });
+}
+
 /// Every shader found into the cache runs translate from.
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf>) -> Result<()> {
     let progress = Progress::new(Line::Shaders { files_done: 0, files_total: 0, shaders_done: 0 });
@@ -435,38 +460,25 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
     let mut scan = FileScan::new(MAX_FILE, false);
     for root in &paths {
         for (path, data) in scan.files(root) {
-            let jobs = sources(&data);
-            let next = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let Some(bytes) = job.bytes() else { continue };
-                            let hash = blake3::hash(&bytes);
-                            if !lock(&seen).insert(hash) {
-                                continue;
-                            }
-                            match victory_hle::modules::d3d12x::precompile(&bytes) {
-                                Ok(_) => {
-                                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                                    if n.is_multiple_of(1000) {
-                                        println!("{n} shaders in the cache, {:.0} s", progress.elapsed().as_secs_f64());
-                                    }
-                                }
-                                Err(why) => {
-                                    let hex = hash.to_hex()[..16].to_owned();
-                                    if list.is_some() {
-                                        let line = format!("{hex}	{}{}	{why}", path.display(), job.label());
-                                        lock(&lines).push(line);
-                                    }
-                                    let mut failed = lock(&failed);
-                                    failed.entry(why).or_insert((0, hex)).0 += 1;
-                                }
-                            }
-                            progress.update(|| report(files_done));
+            visit_unique_sources(&data, threads, &seen, |job, bytes, hash| {
+                match victory_hle::modules::d3d12x::precompile(bytes) {
+                    Ok(_) => {
+                        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n.is_multiple_of(1000) {
+                            println!("{n} shaders in the cache, {:.0} s", progress.elapsed().as_secs_f64());
                         }
-                    });
+                    }
+                    Err(why) => {
+                        let hex = hash.to_hex()[..16].to_owned();
+                        if list.is_some() {
+                            let line = format!("{hex}	{}{}	{why}", path.display(), job.label());
+                            lock(&lines).push(line);
+                        }
+                        let mut failed = lock(&failed);
+                        failed.entry(why).or_insert((0, hex)).0 += 1;
+                    }
                 }
+                progress.update(|| report(files_done));
             });
             files_done += 1;
             progress.update(|| report(files_done));

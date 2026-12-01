@@ -128,7 +128,7 @@ enum Command {
     /// VICTORY_WARM_LIBRARY=1 also checkpoints the host pipeline library.
     #[cfg(windows)]
     Warm {
-        /// Path to the title executable for the shader coverage check.
+        /// Path to the game directory or title executable for the shader coverage check.
         #[arg(requires = "check")]
         exe: Option<PathBuf>,
         /// The title's console model.
