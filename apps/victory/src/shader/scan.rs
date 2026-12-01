@@ -30,6 +30,11 @@ impl FileScan {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn had_errors(&self) -> bool {
+        self.walk_errors != 0 || self.metadata_errors != 0 || self.read_errors != 0
+    }
+
     pub(crate) fn files(&mut self, root: &Path) -> impl Iterator<Item = (PathBuf, Vec<u8>)> {
         WalkDir::new(root).into_iter().filter_map(move |entry| {
             let entry = match entry {

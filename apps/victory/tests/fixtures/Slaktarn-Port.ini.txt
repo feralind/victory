@@ -1,0 +1,175 @@
+# Slaktarn-Best.ini: Tom's play profile = settings of the clean restaurant run (2026-11-28). Build: H:\slak-fix-fill.
+# Steam launch options: "H:\VIctory-Play\Slaktarn-Best.ini"
+# SlaktarnVI S70 graphics settings at 1080p, frame generation on.
+# Paths and console selection. The launcher expands %LOCALAPPDATA%.
+ROOT=H:\slak-port
+GAME=H:\GTA6\GTA6\game_scarlett_master.exe
+CONSOLE=series-s
+VICTORY_GAME_DIR=H:\GTA6\GTA6
+VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-slaktarn
+
+# Title output and host FidelityFX
+VICTORY_OUTPUT=1920x1080
+VICTORY_UPSCALER=7
+VICTORY_FFX_SCALE=0.6667
+VICTORY_FIDELITYFX_DIR=H:\slak-fix-fill\target\diag\fidelityfx
+# (2026-11-29) 1 = FSR 3.1.6 frame gen: boat dragged over its wake in generated frames. 4 = FSR 4 ML frame gen (RDNA4).
+VICTORY_FIDELITYFX_FRAMEGEN=4
+VICTORY_FRAME_INTERVAL_MS=16.667
+VICTORY_PANEL=1
+VICTORY_BVH_BUILDER=0
+VICTORY_AMBIENT=0.8
+VICTORY_AMBIENT_REFLECT=1
+
+# Renderer settings from scripts/play.ps1, with pipeline recording from run-7900.sh.
+VICTORY_TEXTURE_NO_WAIT=1
+VICTORY_RELAY=2
+VICTORY_WIDE_BACK=1
+VICTORY_CARD_REHASH_RUNS=1
+VICTORY_JOIN_COPIES=1
+VICTORY_INDIRECT_WINDOW=1
+VICTORY_RELAY_COPY=1
+VICTORY_CARD_STEPS=2
+VICTORY_INDIRECT_BATCH=2
+VICTORY_MAP_THREADS=1
+# Asset loading fix: =0 kept the game's streaming threads at IDLE priority, so with busy cores they ran ~once per
+# 4 s and loads finished 1.1 s late on average (4.8 s worst). Default (line off) raises them to below-normal.
+# VICTORY_TITLE_PRIORITIES=0
+# Streaming log: one line per disk read (asked/started/done/seen) to measure load latency. Log only.
+VICTORY_CARD_AWAKE=1
+VICTORY_SHOW_AFTER=1
+VICTORY_D3D12_DRED=light
+VICTORY_PORT_DESCRIPTORS=1
+VICTORY_PORT_CONSTANTS=1
+VICTORY_PORT_PRIVATE=1
+VICTORY_PORT_CBV=1
+VICTORY_PIPELINE_WAIT_MS=30
+VICTORY_CARD_STEPS_LEARN=1
+VICTORY_THIN=1
+VICTORY_JOIN_PARTS=8
+VICTORY_UPLOAD_AHEAD=1
+VICTORY_CARD_BUFFERS_MIN_KB=64
+VICTORY_PIPELINE_BOOK=1
+
+# Cover the entire monitor and disable DXGI Alt+Enter.
+VICTORY_FULLSCREEN=borderless
+# Request descriptor publication while submissions are queued.
+VICTORY_DESC_SYNC_AT_SUBMIT=1
+# Trim unused texture blocks and pause speculative uploads near the local VRAM budget.
+VICTORY_VRAM_BUDGET_GUARD=1
+# Read shader stream descriptors safely even when they are unaligned.
+VICTORY_UNALIGNED_STREAM=1
+# Checkpoint the D3D12 pipeline library during an explicit offline warm command.
+VICTORY_WARM_LIBRARY=1
+
+# Live diagnosis (watch with C:\Users\Tom\AppData\Local\VIctory\push\tools\live\monitor.cmd):
+# every real frame slower than 50 ms logs a SPIKE line with where its time went.
+# one LIVE summary line per second (real fps, generated fps, p99, top costs).
+# press F9 when something looks/feels wrong: saves a screenshot + marks the log (+ last 120 frame breakdowns).
+# VICTORY_RECORD=%LOCALAPPDATA%\VIctory\push\runs\marks   (off: also starts the full GPU frame recorder, costs fps; enable only for a capture)
+
+# Menu fix: 0 = let the game draw its own UI composition (restores the dark panel behind menu pop-ups).
+# Frame generation and FSR 4 stay on. If HUD text smears while moving, set back to 1 (or delete the line).
+# (2026-11-29) was 0: HUD/subtitle text doubled in generated frames while moving (F9 run 010957).
+VICTORY_FG_UI_LAYER=1
+
+# ---- next2 additions ----
+# Crash fix (always on in code): raw constant-buffer twins only at 16-byte aligned offsets (SlaktarnVI issue #5).
+# Missing pipeline method (DeserializeComputePipelineStateX, slot 0x218): the title stops going without those pipelines.
+# VICTORY_FSPX_PIPELINES=1   (OFF: turns the world gray + 30 s slower load, see the gray-bisect report)
+# Black textures (partial): mirror placed UAV texture views once the title gives them an address.
+VICTORY_PLACED_UAV_LATE=1
+# Smaller menus/HUD (0.5-1.0). Only scales the separate UI layer: with VICTORY_FG_UI_LAYER=0 it may do nothing.
+# VICTORY_UI_SCALE=0.80
+
+# next3 fixes. Each is off until the bench shows it helps; uncomment one at a time to try it.
+# Reuse temporary upload buffers (fewer MakeResident/map waits).
+# VICTORY_UPLOAD_POOL=1
+# Single-page residency check instead of VirtualQuery in the write watcher.
+VICTORY_FAST_PAGE_QUERY=1
+# Stop Windows power-throttling the game's threads.
+VICTORY_NO_ECOQOS=1
+# Game/streaming/submit on P-cores, shader builds and log writers on E-cores (may slow cold shader builds).
+VICTORY_CPU_SETS=1
+# Refresh textures right after the game writes them (faster texture pop-in).
+# VICTORY_TEXTURE_COMPLETED_WRITES=1
+# Fixed sampler order for the shader cache. Changes cache keys: needs a fresh warm-up.
+# VICTORY_SAMPLER_ORDER=1
+# Skip journal refreshes that copy nothing (synthetic test: no measurable gain).
+# VICTORY_WATCH_COALESCE=1
+# Black BC textures: shadow write target copied into the BC texture. Also logs the address-0 views (likely the 17L sign/door).
+# VICTORY_BC_UAV_COMPANION=1
+
+# Frame generation presents no longer wait for all GPU work every frame: +1 real fps in both bench pairs,
+# title Present wait -6 to -7.6 ms, 8-minute run clean. Crashed once on Windows in an older build (~4 min): if it crashes, use Slaktarn-FG-next3.ini.
+VICTORY_FG_SENT_AHEAD=1
+# Narrow upload-fill wait (bench candidate); VERIFY checks bytes after landing.
+# VICTORY_FILL_NARROW=1
+# VICTORY_FILL_NARROW_VERIFY=1
+LOGDIR=%LOCALAPPDATA%\VIctory\push\runs
+VICTORY_CARD_STEPS_GATE=0
+VICTORY_DSTORAGE_LOG=%LOCALAPPDATA%\VIctory\push\runs\dstorage-{STAMP}.log
+VICTORY_FILL_GPU_STAGE=0
+VICTORY_FILL_GPU_STAGE_VERIFY=1
+VICTORY_FILL_NARROW=0
+VICTORY_FILL_NARROW_VERIFY=0
+VICTORY_LIVE=1
+VICTORY_LOG=warn,victory_gpu=info,victory_hle::modules::fidelityfx=info
+VICTORY_MARK_KEY=F9
+VICTORY_SPIKE_EXPLAIN=50
+# Fix (2026-11-28, n1): split the title's big physical-memory sections into 16 MiB sections. One ~6 GiB section with
+# ~75k views made every page map/unmap 100-800 us in the world (Windows rescans all views under the section lock):
+# render-thread stalls, multi-second hitches, assets/interior streaming in seconds late. Measured: 161/103 -> 10/2.7 us.
+VICTORY_SECTION_MB=16
+# Fix (2026-11-28, n1): Bink's movie clock never steps backward. Our reconstructed counter stepped back by a tick in
+# every boot (log: "clamped a backward Bink QPC sample"); Bink's unsigned elapsed timer then underflows and the movie
+# transition after the account picker can freeze (3 of 8 boots hung on a blank screen before; 0 of 3 with this).
+VICTORY_BINK_MONOTONIC_QPC=1
+# Speed (2026-11-28, n1): two-stage submit - D3D12 recording and send move to a victory-send thread, so the submit lane
+# prepares the next submission meanwhile. Measured: lane 56-58 -> 54 ms, real fps +0.7-1.3 (runs n7-*), pictures equal.
+# Reviewed by claude-nhox + swarm-4 (ordering rules I1-I7). If a crash ever appears, delete this line first.
+VICTORY_SUBMIT_SPLIT=1
+# Fix (2026-11-28, n1): huge UI on Series X at 1080p. The title lays its UI out on a 4K canvas; Series S keeps a
+# 4K UI target, but on Series X our 1080p output patch shrank the UI target to 1080p, so everything drew 2x.
+# This gives Series X the 4K UI canvas (title+0x1de410a) and composites it down: picker text 54 -> 26 px, identical
+# to Series S; subtitles console-size; fps unchanged (runs n11-*). Output stays 1080p, render 720p.
+VICTORY_UI_FIT=4
+# Fix (2026-11-28, n2): textures the title/GPU rewrites without telling us were caught late and re-uploaded from CPU
+# memory (possibly stale texels). Use the GPU's own copy as the source, and refresh streamed textures on DirectStorage
+# completion. Late re-uploads 312 -> 165 per run, hitches 19 -> 15/min, pictures fine (runs n15-*). Remove both if
+# a texture ever looks wrong/frozen.
+VICTORY_TEX_NOTICE_GPU_SOURCE=1
+VICTORY_TEX_NOTICE_STREAM_COMPLETE=1
+# Fix (2026-11-29, n1): trees/palms blinking out for single frames ("Just Like Paradise" shot, beach). On Windows the
+# tree cull's unaligned raw buffer views went null (~550/frame at the beach); now patched in our per-list heap
+# (ported from klbf-lab). If the device is ever lost, delete this line first. Check the log's "(N null)" drops to ~0.
+VICTORY_RAW_VIEW_FIX=1
+# Fix (2026-11-29, n1, untested before): textures refused "for lack of room" (459 at the beach, VRAM 11.4/12.9 GB)
+# -> missing/blinking background assets. Use free space inside existing texture heaps first. Remove if textures look wrong.
+# (2026-11-29) POOL_RECOVERY removed: refusals still rose 459 -> 577 -> 889 with it.
+# Missing textures (bottle label): textures were turned down at 90% of the card budget while ~1 GB sat unused. 94 = more room.
+VICTORY_TEXTURE_ROOM_PERCENT=94
+# Fix (2026-11-29, n1): purple/magenta plants. With VICTORY_BVH_BUILDER=0 the ray-tracing structures are never built,
+# and rays walking their stale memory brought back garbage light. Now every ray misses (ported from VIctory-NVIDIA).
+# Part of the shader cache key: changing it re-translates shaders. Ignored if VICTORY_BVH_BUILDER=1.
+VICTORY_BVH_MISS=1
+
+
+# Test (2026-11-30): late police uniforms. The game's streaming threads at normal priority, level with ours. Delete to undo.
+VICTORY_TITLE_PRIORITIES=normal
+# Next run, glass (one change per run):
+# VICTORY_GLASS_SSR=1
+# Test (2026-11-30): our reflection limit off for glass only (the noise on window panes). Delete to undo.
+VICTORY_REFLECT_GLASS=off
+# Keyboard and mouse + F1 settings menu (ported from upstream)
+VICTORY_KBM=1
+
+# Upstream picture fixes (ported, frame-checked 2026-11-30). Delete a line to turn that fix off.
+# VICTORY_THIN_BAKE=2   (off 2026-11-30: green faces on the boat; NoBake played fine)
+VICTORY_RENDER_XOR=1
+VICTORY_UNORDERED_NOW_KB=1024
+VICTORY_UP_SHORE=1
+VICTORY_UP_TEXTURE_WRITE_BASELINE=1
+VICTORY_UP_TEXTURE_UNSENT=1
+VICTORY_UP_TEXTURE_CARD_COPIES=1
+VICTORY_UP_RAW_TWIN_BOUNDS=1

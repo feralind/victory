@@ -900,3 +900,31 @@ mod tests {
         assert!(format!("{error:#}").contains("worker unavailable"));
     }
 }
+
+pub(crate) fn cache_fingerprint() -> String {
+    let fingerprint = known::fingerprint();
+    if known::warm_library() {
+        format!("library-{fingerprint}")
+    } else {
+        fingerprint
+    }
+}
+
+/// Old "<fingerprint> <key>" records included refusals. Only explicit
+/// outcomes count, and a later attempt supersedes an earlier one.
+pub(crate) fn made_history<'a>(
+    records: &'a str,
+    fingerprint: &str,
+) -> HashMap<&'a str, (bool, usize)> {
+    let mut history = HashMap::new();
+    for (attempt, line) in records.lines().enumerate() {
+        let mut fields = line.split(' ');
+        if fields.next() == Some(fingerprint)
+            && let (Some(status @ ("made" | "refused")), Some(key), None) =
+                (fields.next(), fields.next(), fields.next())
+        {
+            history.insert(key, (status == "made", attempt));
+        }
+    }
+    history
+}
