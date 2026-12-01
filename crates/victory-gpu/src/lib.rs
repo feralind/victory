@@ -144,6 +144,10 @@ mod upload;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
+mod wc_back;
+#[cfg(windows)]
+pub use wc_back::{forget as title_memory_forget_wc, title_memory_protection};
+#[cfg(windows)]
 mod texback;
 #[cfg(windows)]
 mod vram_budget;

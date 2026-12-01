@@ -4810,6 +4810,21 @@ impl Shadow {
         self.card.is_some()
     }
 
+    /// An ordinary card-local buffer over native write-watched title pages.
+    /// Require full-page refresh boundaries so a partial first refresh cannot
+    /// qualify a copy that still needs to send its initial title data.
+    pub(crate) fn wc_card_owned(&self) -> bool {
+        self.card.is_some()
+            && !card_all()
+            && !self.window
+            && self.place.is_none()
+            && self.own.get().is_none()
+            && self.watched.load(Ordering::Acquire) == 1
+            && self.start.is_multiple_of(PAGE as u64)
+            && self.len.is_multiple_of(PAGE as u64)
+            && self.copied.iter().all(|page| page.load(Ordering::Acquire) != 0)
+    }
+
     /// Shaders store in it what is not declared: from here on only the dwords
     /// the title changes go up ([`by_address`]).
     pub(crate) fn keep_stores(&self) {

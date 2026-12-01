@@ -202,6 +202,9 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     if !at.is_null() {
+        let private_watched = kind & (MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH | MEM_REPLACE_PLACEHOLDER)
+            == MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH;
+        victory_gpu::title_memory_protection(at as usize, size, asked, private_watched);
         victory_gpu::fill_trace_xmem_allocated(at as usize, size, asked, kind, flags);
     }
     #[cfg(feature = "diagnostics")]
@@ -393,6 +396,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            victory_gpu::title_memory_forget_wc(address as usize, 0);
             #[cfg(feature = "diagnostics")]
             ui_scan::release(address as usize, || VirtualFree(address, 0, MEM_RELEASE));
             #[cfg(not(feature = "diagnostics"))]

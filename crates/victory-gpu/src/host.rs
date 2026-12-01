@@ -1005,6 +1005,7 @@ fn get_host(record: bool) -> Option<&'static Host> {
 }
 
 fn create(_record: bool) -> windows::core::Result<Host> {
+    crate::wc_back::on();
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
@@ -5603,6 +5604,8 @@ impl Host {
             // Pieces caught while a later flight was at them (`torn`).
             let suspects = fetch.as_ref().map(|f| &f.suspects);
             let mut seen = std::collections::HashSet::new();
+            let mut skipped = std::collections::HashSet::new();
+            let wc_no_back = crate::wc_back::on() && !torn::on() && !upcheck::on();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
                 let flags: Vec<(usize, u32, bool)> = plan
@@ -5620,6 +5623,7 @@ impl Host {
                 let fetched = flagged_pieces(&flags);
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
+                    let mut skip_back = None;
                     if upcheck::on() {
                         upcheck::declared(r.shadow.id(), r.span.from as usize, r.span.to as usize);
                     }
@@ -5637,10 +5641,18 @@ impl Host {
                                     continue;
                                 }
                             }
+                            let piece = (copy, lo, hi);
+                            if wc_no_back && *skip_back.get_or_insert_with(|| crate::wc_back::skip(&r.shadow, r.declared)) {
+                                skipped.insert(piece);
+                                continue;
+                            }
                             if upcheck::on() {
                                 upcheck::fetched(r.shadow.id(), lo);
                             }
-                            seen.insert((copy, lo, hi));
+                            if wc_no_back {
+                                skipped.remove(&piece);
+                            }
+                            seen.insert(piece);
                             pieces.push((r.shadow.clone(), lo, hi, total));
                             total += (hi - lo) as u64;
                         }
@@ -5648,6 +5660,7 @@ impl Host {
                     crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
                 }
             }
+            crate::wc_back::skipped(skipped.len() as u64, skipped.iter().map(|&(_, lo, hi)| (hi - lo) as u64).sum());
         }
         if land::on() {
             // In the order they are landed, each byte of a copy once.
@@ -6023,19 +6036,31 @@ impl Host {
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
         plan.picked_found(differs);
+        let wc_no_back = crate::wc_back::on() && !upcheck::on();
+        let mut skipped = std::collections::HashSet::new();
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
+            let mut skip_back = None;
             for p in 0..r.span.pieces {
                 if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
                     continue;
                 }
                 let (lo, hi) = r.shadow.card_piece(&r.span, p);
-                if lo < hi && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi)) {
+                let piece = (std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi);
+                if lo < hi && wc_no_back && *skip_back.get_or_insert_with(|| crate::wc_back::skip(&r.shadow, r.declared)) {
+                    if !seen.contains(&piece) {
+                        skipped.insert(piece);
+                    }
+                } else if lo < hi && seen.insert(piece) {
+                    if wc_no_back {
+                        skipped.remove(&piece);
+                    }
                     pieces.push((i, lo, hi, total));
                     total += (hi - lo) as u64;
                 }
             }
             crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
         }
+        crate::wc_back::skipped(skipped.len() as u64, skipped.iter().map(|&(_, lo, hi)| (hi - lo) as u64).sum());
         let mut written = vec![0usize; plan.ranges.len()];
         if !pieces.is_empty() {
             if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
@@ -8076,6 +8101,8 @@ impl HostList {
         for target in wanted {
             self.settle(&target.copy, COPY_SOURCE);
             if let Some(back) = crate::texback::record(&self.list, target) {
+                let (from, to) = back.range();
+                crate::wc_back::forget(from, to - from);
                 self.deferred().texture_backs.push(back);
             }
         }
@@ -8654,6 +8681,7 @@ impl HostList {
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
+        crate::wc_back::forget(dst as usize, rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row));
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
     }
 
@@ -9054,6 +9082,7 @@ impl HostList {
     /// As [`HostList::defer_host`], for work that reads `len` bytes of title
     /// memory at `from`.
     pub(crate) fn defer_host_read(&self, from: usize, len: usize, work: impl Fn() + Send + 'static) {
+        crate::wc_back::forget(from, len);
         self.deferred().copies.push(Step::Host(Box::new(work), (from, from + len)));
     }
 
@@ -10722,6 +10751,9 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     if copied {
         copyback::read(src as usize, len);
     }
+    if copied {
+        crate::wc_back::forget(src as usize, len);
+    }
     copied
 }
 
@@ -11100,6 +11132,7 @@ impl Meter {
             let [back_ms, back_mb] = [0, 1].map(|i| {
                 COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
             });
+            let wc_no_back = crate::wc_back::stats_line(frames);
             let dropped = crate::draw::take_dropped() as f64 / frames;
             let indirect = crate::list::take_indirect() as f64 / frames;
             let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
@@ -11313,7 +11346,7 @@ impl Meter {
                 tracing::info!(
                     "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                      {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
-                     GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
+                     GPU; {back_ms:.1} copying back {back_mb:.1} MB{wc_no_back}), {draws:.0} draws/frame, \
                      dropped {dropped:.0} without a host pipeline ({making} being made) and \
                      {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                      textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \

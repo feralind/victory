@@ -3547,6 +3547,10 @@ extern "system" fn resource_release(this: This) -> u32 {
 extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
     if !out.is_null() {
         let r = resource(this);
+        #[cfg(windows)]
+        if r.desc.dimension == BUFFER {
+            crate::wc_back::forget(r.data() as usize, r.desc.width as usize);
+        }
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write(r.data()) };
         #[cfg(windows)]
