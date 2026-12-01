@@ -2,10 +2,10 @@
 //! processes of their own: a compiler that crashes or hangs costs one pipeline.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,10 @@ use crate::translate::visit_unique_sources;
 /// Pipelines a process makes before another takes its place: the compiler's
 /// and the translations' memory goes with it.
 const AT_ONCE: usize = 40;
+// Reuse the device, book and shader translations across checkpoints, then
+// recycle the process to bound the memory the driver and translator retain.
+const LIBRARY_BATCH: usize = 2048;
+const CHECKPOINT_EVERY: Duration = Duration::from_secs(20);
 /// A pipeline that takes longer is taken for one the compiler hangs on.
 const LONGEST: Duration = Duration::from_secs(180);
 
@@ -223,7 +227,7 @@ fn warm(
     limit: Option<usize>,
     again: bool,
     used: bool,
-    start_worker: impl Fn(&[usize], &std::fs::File) -> Result<Child> + Sync,
+    start_worker: impl Fn(&[usize], &std::fs::File, usize, bool) -> Result<Child> + Sync,
 ) -> Result<()> {
     if prepare_empty_cache() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -267,8 +271,13 @@ fn warm(
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     // A durable worker opens the preceding worker's checkpoint before adding to it.
     let jobs = if durable { 1 } else { jobs.unwrap_or(cores * 2 / 3).max(1) };
+    let threads = if durable && !known::warm_sampler_order() {
+        warm_threads(cores.saturating_sub(2).max(1))?
+    } else {
+        1
+    };
     if durable {
-        println!("warming the host pipeline library (one writer)");
+        println!("warming the host pipeline library (one writer, {threads} compiler threads)");
     }
     println!(
         "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes",
@@ -283,7 +292,12 @@ fn warm(
     let reports = Mutex::new(WarmProgress::default());
     progress.update(|| lock(&reports).line(all.len()));
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
-    let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
+    let mut done_out = std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?;
+    if !listed.is_empty() && !listed.ends_with('\n') {
+        // A killed controller may have left a partial final record.
+        done_out.write_all(b"\n")?;
+    }
+    let done_out = Mutex::new(done_out);
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
     let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
@@ -295,7 +309,8 @@ fn warm(
         &all,
         jobs,
         durable,
-        |these| start_worker(these, &log),
+        threads,
+        |these, threads| start_worker(these, &log, threads, durable),
         |n, ms| {
             let mut reports = lock(&reports);
             reports.record(n, ms);
@@ -319,7 +334,8 @@ fn warm(
             }
             drop(state);
             let status = if there { "made" } else { "refused" };
-            let _ = writeln!(lock(&done_out), "{fingerprint} {status} {}", keys[n]);
+            let record = format!("{fingerprint} {status} {}\n", keys[n]);
+            let _ = lock(&done_out).write_all(record.as_bytes());
         },
         |n, why| {
             println!("pipeline {n} {}: {why}", keys[n]);
@@ -349,16 +365,24 @@ fn warm(
     Ok(())
 }
 
+fn warm_threads(default: usize) -> Result<usize> {
+    let Some(value) = std::env::var_os("VICTORY_WARM_THREADS") else { return Ok(default.min(64)) };
+    value.to_str().and_then(|n| n.parse().ok()).filter(|n| (1..=64).contains(n))
+        .context("VICTORY_WARM_THREADS must be an integer from 1 to 64")
+}
+
 fn run_batches(
     all: &[usize],
     jobs: usize,
     durable: bool,
-    start: impl Fn(&[usize]) -> Result<Child> + Sync,
+    threads: usize,
+    start: impl Fn(&[usize], usize) -> Result<Child> + Sync,
     report: impl Fn(usize, Option<f64>) + Sync,
     each: impl Fn(usize, f64, bool) + Sync,
     bad: impl Fn(usize, String) + Sync,
 ) -> Result<()> {
-    let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
+    let batch_size = if durable { LIBRARY_BATCH } else { AT_ONCE };
+    let chunks: Vec<&[usize]> = all.chunks(batch_size).collect();
     let next = AtomicUsize::new(0);
     // Stop launching workers after a setup failure. In-flight workers can still report.
     let failure = OnceLock::new();
@@ -367,30 +391,35 @@ fn run_batches(
             s.spawn(|| {
                 while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let mut rest = chunk.to_vec();
+                    let mut threads = threads;
                     while !rest.is_empty() {
                         if failure.get().is_some() {
                             return;
                         }
-                        let outcome = start(&rest)
+                        let mut confirmed = HashSet::new();
+                        let outcome = start(&rest, threads)
                             .context("could not start warm worker")
-                            .and_then(|process| child(process, durable, &report, &each));
+                            .and_then(|process| child(process, durable, &report, |n, ms, kept| {
+                                if confirmed.insert(n) {
+                                    each(n, ms, kept);
+                                }
+                            }));
                         match outcome {
-                            Ok(Some((made, why))) => {
-                                if made >= rest.len() {
-                                    if durable {
-                                        let _ = failure.set(anyhow::anyhow!("warm worker stopped during checkpoint: {why}"));
-                                        return;
-                                    }
-                                    break;
+                            Ok(Some((active, why))) => {
+                                if threads > 1 && rest.len() > 1 {
+                                    // An abnormal exit can come from any compiler thread.
+                                    // Retry the uncommitted records serially to isolate it.
+                                    rest.retain(|n| !confirmed.contains(n));
+                                    threads = 1;
+                                    continue;
                                 }
-                                report(rest[made], None);
-                                bad(rest[made], why);
-                                if durable {
-                                    // The worker lost its uncheckpointed prefix. Retry it.
-                                    rest.remove(made);
-                                } else {
-                                    rest.drain(..=made);
-                                }
+                                let Some(failed) = active else {
+                                    let _ = failure.set(anyhow::anyhow!("warm worker exited with no active pipeline: {why}"));
+                                    return;
+                                };
+                                report(failed, None);
+                                bad(failed, why);
+                                rest.retain(|&n| n != failed && !confirmed.contains(&n));
                             }
                             Ok(None) => break,
                             Err(error) => {
@@ -411,7 +440,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// A worker for `these`; what it logs goes to the end of `log`.
-fn start_worker(these: &[usize], log: &std::fs::File) -> Result<Child> {
+fn start_worker(these: &[usize], log: &std::fs::File, threads: usize, durable: bool) -> Result<Child> {
     use std::os::windows::process::CommandExt;
     const IDLE_PRIORITY_CLASS: u32 = 0x40;
     let exe = std::env::current_exe().context("could not locate the warm worker executable")?;
@@ -421,127 +450,226 @@ fn start_worker(these: &[usize], log: &std::fs::File) -> Result<Child> {
     if std::env::var_os("VICTORY_LOG").is_none() {
         command.env("VICTORY_LOG", "warn");
     }
+    if !durable {
+        command.creation_flags(IDLE_PRIORITY_CLASS);
+    }
     command
         .args(["warm", "--these", &list.join(",")])
         .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
+        .env("VICTORY_WARM_THREADS", threads.to_string())
+        .env("VICTORY_WARM_CHILD", "1")
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(log.try_clone().context("could not share the warm log")?)
-        .creation_flags(IDLE_PRIORITY_CLASS)
         .spawn()
         .with_context(|| format!("could not spawn {}", exe.display()))
 }
 
-/// On abnormal exit, return the number of reports before the failure and the exit reason.
+// On an abnormal exit, report an active pipeline and the exit reason.
+type Interrupted = (Option<usize>, String);
+
 fn child(
     mut process: Child,
     durable: bool,
     mut report: impl FnMut(usize, Option<f64>),
     mut each: impl FnMut(usize, f64, bool),
-) -> Result<Option<(usize, String)>> {
+) -> Result<Option<Interrupted>> {
     let Some(out) = process.stdout.take() else {
         let _ = process.kill();
         process.wait().context("warm worker stdout unavailable, failed to reap worker")?;
         anyhow::bail!("warm worker stdout unavailable");
     };
     let process = Mutex::new(process);
-    let (heard, over) = (Mutex::new(Instant::now()), AtomicBool::new(false));
+    let heard = Mutex::new((Instant::now(), HashMap::<usize, Instant>::new()));
     let hung = AtomicBool::new(false);
-    let mut made = 0;
     let mut pending = Vec::new();
+    let (over, watch) = mpsc::channel::<()>();
     std::thread::scope(|s| {
-        s.spawn(|| {
-            while !over.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(500));
-                if lock(&heard).elapsed() > LONGEST {
+        let (watched, hung, process) = (&heard, &hung, &process);
+        s.spawn(move || {
+            while watch.recv_timeout(Duration::from_millis(500)) == Err(mpsc::RecvTimeoutError::Timeout) {
+                let overdue = {
+                    let (last, active) = &*lock(watched);
+                    last.elapsed() > LONGEST || active.values().any(|started| started.elapsed() > LONGEST)
+                };
+                if overdue {
                     hung.store(true, Ordering::Relaxed);
-                    let _ = lock(&process).kill();
+                    let _ = lock(process).kill();
                     return;
                 }
             }
         });
         for line in BufReader::new(out).lines().map_while(Result::ok) {
-            *lock(&heard) = Instant::now();
-            let mut words = line.split(' ');
-            if words.next() == Some("made")
-                && let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
-                && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse())
-            {
-                made += 1;
-                // The parent can show attempts while the library is still being built.
-                report(n, Some(ms));
-                if durable {
-                    pending.push((n, ms, there == "1"));
-                } else {
-                    each(n, ms, there == "1");
+            let now = Instant::now();
+            lock(&heard).0 = now;
+            let mut words = line.split_ascii_whitespace();
+            match words.next() {
+                Some("at") => {
+                    if let Some(n) = words.next().and_then(|n| n.parse().ok()) {
+                        lock(&heard).1.insert(n, now);
+                    }
                 }
+                Some("made") => {
+                    if let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
+                        && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse())
+                    {
+                        lock(&heard).1.remove(&n);
+                        // The parent can show attempts before their checkpoint.
+                        report(n, Some(ms));
+                        if durable {
+                            pending.push((n, ms, there == "1"));
+                        } else {
+                            each(n, ms, there == "1");
+                        }
+                    }
+                }
+                Some("checkpoint") if durable => {
+                    for (n, ms, there) in pending.drain(..) {
+                        each(n, ms, there);
+                    }
+                }
+                _ => {}
             }
         }
-        over.store(true, Ordering::Relaxed);
+        drop(over);
     });
     let status = lock(&process).wait();
     let well = status.as_ref().is_ok_and(|s| s.success());
     if well {
-        for (n, ms, there) in pending {
-            each(n, ms, there);
-        }
+        anyhow::ensure!(pending.is_empty(), "warm worker exited with uncheckpointed results");
         return Ok(None);
     }
     let timed_out = hung.load(Ordering::Relaxed);
-    if durable && !timed_out && status.as_ref().ok().and_then(|s| s.code()) == Some(1) {
-        anyhow::bail!("warm library worker setup or checkpoint failed, see warm-log.txt");
+    if !timed_out && status.as_ref().ok().and_then(|s| s.code()) == Some(1) {
+        anyhow::bail!("warm worker setup or checkpoint failed, see warm-log.txt");
     }
     let why = if timed_out {
         format!("hung for {} s", LONGEST.as_secs())
     } else {
         status.map_or_else(|e| e.to_string(), |s| format!("{s}"))
     };
-    Ok(Some((made, why)))
+    let active = lock(&heard).1.keys().next().copied();
+    Ok(Some((active, why)))
+}
+
+enum Attempt {
+    Started(usize, Option<mpsc::SyncSender<()>>),
+    Finished(usize, f64, bool),
 }
 
 /// What such a process does.
 fn make(dir: &Path, these: &str) -> Result<()> {
     let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
-    // `VICTORY_STACKS=<seconds>`: every thread's stack then, to see where a
-    // pipeline that never comes is stuck (six hang under Proton).
+    // VICTORY_STACKS=<seconds> records the threads of a stuck compiler.
     #[cfg(feature = "diagnostics")]
     victory_loader::dump_stacks_on_schedule();
-    // On a thread with a stack as large as the runtime's pipeline workers
-    // have: the main thread's 1 MiB ended in a stack overflow under Proton
-    // for the title's largest shaders (`victory_gpu`'s `PIPELINE_STACK`).
-    const STACK: usize = 64 << 20;
-    std::thread::scope(|scope| {
-        let worker = std::thread::Builder::new().name("victory-warm".into()).stack_size(STACK).spawn_scoped(scope, || -> Result<()> {
-        let cfg = victory_core::Config::load()?;
-        victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
-        let writer = known::warm_library().then(|| known::open_warm_library(dir.to_path_buf())).transpose()?;
-        let mut out = std::io::stdout();
-        let mut reported = 0;
-        known::make(dir, &these, |n, came| {
-            reported += usize::from(came.is_some());
-            if let Some((_, false)) = came {
-                // (In the warm log, after what the host or the translator said of it.)
-                tracing::warn!(pipeline = n, "no host pipeline made");
-            }
-            let told = match came {
-                None => writeln!(out, "at {n}"),
-                Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
-            };
-            if told.and_then(|()| out.flush()).is_err() {
-                // Whoever asked is gone.
-                std::process::exit(1);
-            }
-        });
-        if let Some(_writer) = writer {
-            anyhow::ensure!(reported == these.len(), "warm pipeline book is missing requested entries");
-            known::save_warm_library()?;
+
+    if std::env::var_os("VICTORY_WARM_CHILD").is_some_and(|v| v == "1") {
+        // The controller keeps this pipe open. If it is killed, release the
+        // writer lock even when a compiler thread is stuck in the driver.
+        std::thread::Builder::new().name("victory-warm-parent".into()).spawn(|| {
+            let _ = std::io::stdin().read(&mut [0]);
+            std::process::exit(1);
+        })?;
+    }
+    let durable = known::warm_library();
+    let threads = if durable && !known::warm_sampler_order() { warm_threads(1)? } else { 1 };
+    let threads = threads.min(these.len());
+    let cfg = victory_core::Config::load()?;
+    known::use_translations(cfg.cache_subdir("shaders")?);
+    let _writer = durable.then(|| known::open_warm_library(dir.to_path_buf())).transpose()?;
+    let book = known::WarmBook::open(dir, &these);
+    if durable {
+        anyhow::ensure!(these.iter().all(|&n| book.contains(n)), "warm pipeline book is missing requested entries");
+    }
+    let (events, attempts) = mpsc::channel();
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| -> Result<()> {
+        for _ in 0..threads {
+            let (events, book, these, next) = (events.clone(), &book, &these, &next);
+            let mut reader = book.reader()?;
+            // The title's largest shaders can overflow the default stack under Proton.
+            std::thread::Builder::new().name("victory-warm".into()).stack_size(64 << 20)
+                .spawn_scoped(scope, move || {
+                    while let Some(&n) = these.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if !durable && !book.contains(n) {
+                            continue;
+                        }
+                        if threads == 1 {
+                            // The parent must have the ID before a serial
+                            // compiler can crash and take this process down.
+                            let (ready, announced) = mpsc::sync_channel(0);
+                            if events.send(Attempt::Started(n, Some(ready))).is_err() || announced.recv().is_err() {
+                                return;
+                            }
+                        } else if events.send(Attempt::Started(n, None)).is_err() {
+                            return;
+                        }
+                        let (ms, kept) = reader.make(n);
+                        if events.send(Attempt::Finished(n, ms, kept)).is_err() {
+                            return;
+                        }
+                    }
+                })?;
         }
-        // Without waiting for the host's threads.
-        let _ = out.flush();
-        std::process::exit(0)
+        drop(events);
+        // Exit immediately on a lost parent pipe or checkpoint error. A
+        // compiler thread may still be deep in a driver call.
+        if let Err(error) = report_attempts(attempts, durable) {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        Ok(())
     })?;
-        worker.join().map_err(|_| anyhow::anyhow!("the warm thread panicked"))?
-    })
+    // Without waiting for the host's threads.
+    std::process::exit(0)
+}
+
+fn report_attempts(attempts: mpsc::Receiver<Attempt>, durable: bool) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    let mut last = Instant::now();
+    let mut pending = false;
+    let checkpoint = |out: &mut std::io::StdoutLock<'_>| -> Result<()> {
+        known::save_warm_library()?;
+        writeln!(out, "checkpoint")?;
+        out.flush()?;
+        Ok(())
+    };
+    loop {
+        let event = if durable && pending {
+            attempts.recv_timeout(CHECKPOINT_EVERY.saturating_sub(last.elapsed()))
+        } else {
+            attempts.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        };
+        match event {
+            Ok(Attempt::Started(n, ready)) => {
+                writeln!(out, "at {n}")?;
+                out.flush()?;
+                if let Some(ready) = ready {
+                    let _ = ready.send(());
+                }
+            }
+            Ok(Attempt::Finished(n, ms, kept)) => {
+                if !kept {
+                    tracing::warn!(pipeline = n, "no host pipeline made");
+                }
+                writeln!(out, "made {n} {ms:.2} {}", u8::from(kept))?;
+                pending = true;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        out.flush()?;
+        if durable && pending && last.elapsed() >= CHECKPOINT_EVERY {
+            checkpoint(&mut out)?;
+            last = Instant::now();
+            pending = false;
+        }
+    }
+    if durable && pending {
+        checkpoint(&mut out)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -597,14 +725,14 @@ mod tests {
         // Both keys refuse at first. A second refusal of key 0 must still
         // give key 1 its turn, and once key 1 succeeds only key 0 remains.
         for (key, made) in [(0, 0), (1, 0), (0, 0), (1, 1), (0, 1)] {
-            warm(&progress, dir, "fp", Some(1), Some(1), false, true, |batch, _log| {
+            warm(&progress, dir, "fp", Some(1), Some(1), false, true, |batch, _log, _, _| {
                 assert_eq!(batch, [key]);
                 fake_child(&format!("echo made {key} 1 {made}"), Stdio::piped())
             })?;
         }
         let records = std::fs::read_to_string(dir.join("warm-done.txt"))?;
         assert_eq!(records.lines().filter(|l| l.starts_with("fp made ")).count(), 2);
-        warm(&progress, dir, "fp", Some(1), None, false, true, |_, _| panic!("both used pipelines were made"))
+        warm(&progress, dir, "fp", Some(1), None, false, true, |_, _, _, _| panic!("both used pipelines were made"))
     }
 
     #[test]
@@ -618,7 +746,8 @@ mod tests {
             &[7, 8, 9],
             1,
             false,
-            |_| {
+            1,
+            |_, _| {
                 starts.fetch_add(1, Ordering::Relaxed);
                 Ok(Command::new(&missing).spawn()?)
             },
@@ -640,7 +769,8 @@ mod tests {
             &[1, 2],
             1,
             false,
-            |_| fake_child("exit /b 0", Stdio::null()),
+            1,
+            |_, _| fake_child("exit /b 0", Stdio::null()),
             |_, _| {},
             |_, _, _| panic!("unexpected completion"),
             |_, _| panic!("unexpected bad pipeline"),
@@ -657,8 +787,9 @@ mod tests {
             &[7, 8, 9],
             1,
             false,
-            |rest| match rest {
-                [7, 8, 9] => fake_child("echo made 7 3.5 1&exit /b 7", Stdio::piped()),
+            1,
+            |rest, _| match rest {
+                [7, 8, 9] => fake_child("echo made 7 3.5 1&echo at 8&exit /b 7", Stdio::piped()),
                 [9] => fake_child("echo made 9 2.0 0", Stdio::piped()),
                 _ => panic!("unexpected batch {rest:?}"),
             },
@@ -683,9 +814,10 @@ mod tests {
             &[7, 8, 9],
             1,
             true,
-            |rest| match rest {
-                [7, 8, 9] => fake_child("echo made 7 3.5 1&exit /b 7", Stdio::piped()),
-                [7, 9] => fake_child("echo made 7 2.0 1&echo made 9 2.0 1", Stdio::piped()),
+            1,
+            |rest, _| match rest {
+                [7, 8, 9] => fake_child("echo made 7 3.5 1&echo at 8&exit /b 7", Stdio::piped()),
+                [7, 9] => fake_child("echo made 7 2.0 1&echo made 9 2.0 1&echo checkpoint", Stdio::piped()),
                 _ => panic!("unexpected batch {rest:?}"),
             },
             |n, ms| {
@@ -701,12 +833,40 @@ mod tests {
     }
 
     #[test]
+    fn parallel_crash_retries_only_uncheckpointed_results_in_serial() -> Result<()> {
+        let done = Mutex::new(Vec::new());
+        let bad = Mutex::new(Vec::new());
+        run_batches(
+            &[7, 8, 9],
+            1,
+            true,
+            4,
+            |rest, threads| match (rest, threads) {
+                ([7, 8, 9], 4) => fake_child(
+                    "echo at 7&echo at 9&echo made 9 2 1&echo checkpoint&echo at 8&echo made 8 2 1&exit /b 7",
+                    Stdio::piped(),
+                ),
+                ([7, 8], 1) => fake_child("echo at 7&exit /b 7", Stdio::piped()),
+                ([8], 1) => fake_child("echo made 8 2 1&echo checkpoint", Stdio::piped()),
+                _ => panic!("unexpected batch {rest:?} with {threads} threads"),
+            },
+            |_, _| {},
+            |n, _, _| lock(&done).push(n),
+            |n, _| lock(&bad).push(n),
+        )?;
+        assert_eq!(*lock(&done), [9, 8]);
+        assert_eq!(*lock(&bad), [7]);
+        Ok(())
+    }
+
+    #[test]
     fn checkpoint_failure_records_no_success_or_bad_key() {
         let error = run_batches(
             &[7, 8],
             1,
             true,
-            |_| fake_child("echo made 7 2.0 1&exit /b 1", Stdio::piped()),
+            1,
+            |_, _| fake_child("echo made 7 2.0 1&exit /b 1", Stdio::piped()),
             |_, _| {},
             |_, _, _| panic!("uncheckpointed pipeline reported as saved"),
             |_, _| panic!("checkpoint failure marked a pipeline bad"),
@@ -724,7 +884,8 @@ mod tests {
             &keys,
             2,
             false,
-            |chunk| {
+            1,
+            |chunk, _| {
                 if chunk[0] == 0 {
                     assert_eq!(lock(&received).recv_timeout(Duration::from_secs(5)).unwrap(), AT_ONCE);
                     anyhow::bail!("worker unavailable")

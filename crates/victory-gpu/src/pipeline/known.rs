@@ -312,39 +312,65 @@ pub fn save_warm_library() -> anyhow::Result<()> {
     super::library::save_warm()
 }
 
-/// Makes the host pipelines of those of `which` (numbers in the file). `each` is told
-/// the number before, and what came of it after: milliseconds and whether
-/// there is one.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
-    let mut places = HashMap::new();
-    walk_shaders(dir, |stage, hash, at, len| { let _ = places.insert(hash, (stage, at, len)); });
-    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
-    let wanted: HashSet<usize> = which.iter().copied().collect();
-    let mut entries = HashMap::new();
-    walk_pipelines(dir, |n, bytes| {
-        if wanted.contains(&n) {
-            entries.insert(n, bytes.to_vec());
-        }
-    });
-    let mut read = |hash: &[u8; 32]| {
-        let &(_, at, len) = places.get(hash)?;
-        let mut bytes = vec![0; len as usize];
-        file.seek(SeekFrom::Start(at)).ok()?;
-        file.read_exact(&mut bytes).ok()?;
-        Some(bytes)
-    };
-    for n in which {
-        let Some(entry) = entries.get(n) else { continue };
-        each(*n, None);
-        let began = std::time::Instant::now();
-        let durable = warm_library();
-        let before = durable.then(super::library::warm_progress).flatten();
-        let made = parse(entry, &mut read)
-            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
-            .is_some();
-        let kept = !durable || before.is_some_and(|before| super::library::warm_progress().is_some_and(|after| before != after));
-        each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made && kept)));
+/// Index of the shader containers and requested pipeline records. One worker
+/// process reads the book once; each compiler thread owns its file cursor.
+pub struct WarmBook {
+    shaders: PathBuf,
+    places: HashMap<[u8; 32], (u64, u32)>,
+    entries: HashMap<usize, Vec<u8>>,
+}
+
+impl WarmBook {
+    pub fn open(dir: &Path, which: &[usize]) -> Self {
+        let mut places = HashMap::new();
+        walk_shaders(dir, |_, hash, at, len| { places.insert(hash, (at, len)); });
+        let wanted: HashSet<usize> = which.iter().copied().collect();
+        let mut entries = HashMap::new();
+        walk_pipelines(dir, |n, bytes| {
+            if wanted.contains(&n) {
+                entries.insert(n, bytes.to_vec());
+            }
+        });
+        Self { shaders: dir.join(SHADERS), places, entries }
     }
+
+    pub fn reader(&self) -> std::io::Result<WarmReader<'_>> {
+        Ok(WarmReader { book: self, file: std::fs::File::open(&self.shaders)? })
+    }
+
+    pub fn contains(&self, n: usize) -> bool {
+        self.entries.contains_key(&n)
+    }
+}
+
+pub struct WarmReader<'a> {
+    book: &'a WarmBook,
+    file: std::fs::File,
+}
+
+impl WarmReader<'_> {
+    pub fn make(&mut self, n: usize) -> (f64, bool) {
+        let began = std::time::Instant::now();
+        let mut read = |hash: &[u8; 32]| {
+            let &(at, len) = self.book.places.get(hash)?;
+            let mut bytes = vec![0; len as usize];
+            self.file.seek(SeekFrom::Start(at)).ok()?;
+            self.file.read_exact(&mut bytes).ok()?;
+            Some(bytes)
+        };
+        let mut make = || {
+            parse(&self.book.entries[&n], &mut read)
+                .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
+                .is_some()
+        };
+        let kept = if warm_library() { super::library::track_warm(make) } else { make() };
+        (began.elapsed().as_secs_f64() * 1e3, kept)
+    }
+}
+
+/// The optional AMD static-sampler registration order follows pipeline order.
+pub fn warm_sampler_order() -> bool {
+    super::sampler_order::on()
 }
 
 #[allow(clippy::type_complexity)]

@@ -125,7 +125,8 @@ enum Command {
     /// (runs with `VICTORY_PIPELINE_BOOK=1` write them down), so that the
     /// driver's cache on disk has them before a run needs one: once per change
     /// of the translator or the driver. Goes on where it was stopped.
-    /// VICTORY_WARM_LIBRARY=1 also checkpoints the host pipeline library.
+    /// VICTORY_WARM_LIBRARY=1 checkpoints the host pipeline library. Set
+    /// VICTORY_WARM_THREADS to override the compiler thread count in that mode.
     #[cfg(windows)]
     Warm {
         /// Path to the game directory or title executable for the shader coverage check.
@@ -137,7 +138,7 @@ enum Command {
         /// Report shader and pipeline cache status without warming either cache.
         #[arg(long, conflicts_with_all = ["jobs", "limit", "again", "these"])]
         check: bool,
-        /// Processes at once (default: two thirds of the logical cores).
+        /// Driver-cache-only processes (default: two thirds of the logical cores).
         #[arg(long)]
         jobs: Option<usize>,
         /// At most this many pipelines.

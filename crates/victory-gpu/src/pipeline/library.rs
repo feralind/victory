@@ -640,11 +640,16 @@ pub(crate) fn pipeline(
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
+    let warm = WARM_KEPT.with(|kept| kept.get().is_some());
+    // Warming may queue two title records for the same host PSO. Keep the
+    // load/create/store sequence together for that name.
+    let _warm_all = warm.then(one_call).flatten();
+    let _warm_one = warm.then(|| same_name(name));
     let began = std::time::Instant::now();
     let loaded = {
         let mut loading = crate::timeline::span("pipeline: acquire library load guards");
-        let _all = one_call();
-        let _one = same_name(name);
+        let _all = (!warm).then(one_call).flatten();
+        let _one = (!warm).then(|| same_name(name));
         let _call = call("load", name);
         loading.next("pipeline: load a PSO from the driver library");
         load(&library.library, PCWSTR(wide.as_ptr()))
@@ -655,6 +660,9 @@ pub(crate) fn pipeline(
     let refused = match loaded {
         Ok(pso) => {
             LOADED.fetch_add(1, Ordering::Relaxed);
+            if warm {
+                WARM_KEPT.with(|kept| kept.set(Some(true)));
+            }
             crate::host::trail(|| {
                 let label = LABEL.with(|l| l.borrow().clone());
                 format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
@@ -677,7 +685,7 @@ pub(crate) fn pipeline(
         )
     });
     let mut storing = crate::timeline::span("pipeline: acquire library store guards");
-    let _all = one_call();
+    let _all = (!warm).then(one_call).flatten();
     let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
     let _call = call("store", name);
     storing.next("pipeline: store a PSO in the driver library");
@@ -685,6 +693,9 @@ pub(crate) fn pipeline(
     // differs) is refused, which leaves the library as it was.
     if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
         library.added.fetch_add(1, Ordering::Relaxed);
+        if warm {
+            WARM_KEPT.with(|kept| kept.set(Some(true)));
+        }
     }
     Ok(pso)
 }
@@ -705,33 +716,55 @@ pub(super) fn open_warm(dir: PathBuf) -> anyhow::Result<std::fs::File> {
     Ok(guard)
 }
 
-/// The offline worker compiles serially. Its successful attempts must
-/// either load the existing PSO or add it to the library.
-pub(super) fn warm_progress() -> Option<(u64, u64)> {
-    Some((LOADED.load(Ordering::Relaxed), library()?.added.load(Ordering::Relaxed)))
+thread_local! {
+    static WARM_KEPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Publish a complete batch using the live reader's file format and
-/// leave the title's early/slow pipeline lists alone.
+/// Attribute the library hit or store to this compiler thread's own attempt.
+pub(super) fn track_warm(make: impl FnOnce() -> bool) -> bool {
+    WARM_KEPT.with(|kept| {
+        kept.set(Some(false));
+        let made = make();
+        kept.replace(None) == Some(true) && made
+    })
+}
+
+/// Checkpoint the current library in the live reader's file format.
 pub(super) fn save_warm() -> anyhow::Result<()> {
     use anyhow::Context;
 
     let dir = DIR.get().context("warm library directory")?;
     let library = library().context("warm pipeline library")?;
+    let began = std::time::Instant::now();
+    let _save = library.saving.write().unwrap_or_else(|e| e.into_inner());
     let stored = library.added.load(Ordering::Relaxed);
     let mut bytes = 0;
     if stored != 0 {
-        // SAFETY: this worker has finished its PSO calls.
+        // SAFETY: the write guard keeps stores from changing the size while saving.
         bytes = unsafe { library.library.GetSerializedSize() };
         let dir = host_folder(dir);
         std::fs::create_dir_all(&dir).context("create host pipeline cache directory")?;
         let tmp = dir.join("host-pipelines.warm-tmp");
         serialise(&library.library, &tmp, bytes)
-            .and_then(|()| replace_library(&dir, &tmp))
+            .and_then(|()| {
+                let next = dir.join(NEXT_FILE);
+                if next.exists() {
+                    // The next reader promotes this file, so it must stay current.
+                    std::fs::rename(&tmp, next)
+                } else {
+                    replace_library(&dir, &tmp)
+                }
+            })
             .context("checkpoint warm pipeline library")?;
         library.added.store(0, Ordering::Relaxed);
     }
-    tracing::info!(bytes, stored, loaded = LOADED.load(Ordering::Relaxed), "host pipeline library warm checkpoint");
+    tracing::info!(
+        bytes,
+        stored,
+        loaded = LOADED.load(Ordering::Relaxed),
+        ms = began.elapsed().as_secs_f64() * 1e3,
+        "host pipeline library warm checkpoint"
+    );
     Ok(())
 }
 
