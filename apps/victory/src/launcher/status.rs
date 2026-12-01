@@ -7,6 +7,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use victory_hle::{known_pipelines as known, modules::d3d12x as shaders};
 
+use super::cache::PipelineCounts;
 use crate::shader::{MAX_FILE, scan::FileScan, sources};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,11 +18,12 @@ pub(super) struct Counts {
     pub(super) used: usize,
     pub(super) warm_missing: usize,
     pub(super) approx: bool,
+    pub(super) known: Option<PipelineCounts>,
 }
 
 impl Counts {
     fn line(self) -> String {
-        format!(
+        let mut line = format!(
             "CACHE_STATUS {} {} {} {} {} {}",
             self.translated,
             self.shaders,
@@ -29,7 +31,12 @@ impl Counts {
             self.used,
             self.warm_missing,
             u8::from(self.approx)
-        )
+        );
+        if let Some(known) = self.known {
+            use std::fmt::Write;
+            let _ = write!(line, " {} {}", known.total, known.missing);
+        }
+        line
     }
 
     pub(super) fn parse(line: &str) -> Option<Self> {
@@ -41,6 +48,16 @@ impl Counts {
             used: fields.next()?.parse().ok()?,
             warm_missing: fields.next()?.parse().ok()?,
             approx: fields.next()? == "1",
+            known: fields
+                .next()
+                .zip(fields.next())
+                .and_then(|(total, missing)| {
+                    let counts = PipelineCounts {
+                        total: total.parse().ok()?,
+                        missing: missing.parse().ok()?,
+                    };
+                    (counts.missing <= counts.total).then_some(counts)
+                }),
         })
     }
 }
@@ -116,7 +133,7 @@ fn pipeline_counts(
     fingerprint: &str,
     durable: bool,
     checkpoint: bool,
-) -> (usize, usize, usize) {
+) -> (usize, usize, usize, PipelineCounts) {
     let book: HashSet<_> = known::keys(dir).into_iter().collect();
     let used = known::used_keys(dir);
     let records = fs::read_to_string(dir.join("warm-done.txt")).unwrap_or_default();
@@ -126,13 +143,19 @@ fn pipeline_counts(
         .lines()
         .filter_map(|line| line.split(' ').next())
         .collect();
-    let is_warm = |key| (!durable || checkpoint) && matches!(history.get(key), Some((true, _)));
+    let is_warm =
+        |key: &str| (!durable || checkpoint) && matches!(history.get(key), Some((true, _)));
     let warmed = used.iter().filter(|key| is_warm(key.as_str())).count();
+    let needs_warm = |key: &str| !is_warm(key) && !bad.contains(key);
     let missing = used
         .iter()
-        .filter(|key| book.contains(*key) && !is_warm(key.as_str()) && !bad.contains(key.as_str()))
+        .filter(|key| book.contains(*key) && needs_warm(key))
         .count();
-    (warmed, used.len(), missing)
+    let all = PipelineCounts {
+        total: book.len(),
+        missing: book.iter().filter(|key| needs_warm(key)).count(),
+    };
+    (warmed, used.len(), missing, all)
 }
 
 pub(crate) fn report_status(game: &Path, cache: &Path, approx: bool) -> Result<()> {
@@ -145,7 +168,7 @@ pub(crate) fn report_status(game: &Path, cache: &Path, approx: bool) -> Result<(
     let pipelines = cache.join("pipelines");
     let durable = known::warm_library();
     let fingerprint = crate::warm::cache_fingerprint();
-    let (warmed, used, warm_missing) = pipeline_counts(
+    let (warmed, used, warm_missing, known) = pipeline_counts(
         &pipelines,
         &fingerprint,
         durable,
@@ -158,6 +181,7 @@ pub(crate) fn report_status(game: &Path, cache: &Path, approx: bool) -> Result<(
         used,
         warm_missing,
         approx: approx || limited,
+        known: Some(known),
     };
     let line = counts.line();
     write_snapshot(&cache.join(".launcher-counts"), &line)?;
@@ -203,12 +227,42 @@ mod tests {
         fs::write(pipelines.join("warm-bad.txt"), format!("{b} failed\n"))?;
         assert_eq!(
             pipeline_counts(&pipelines, "library-fp", true, true),
-            (1, 2, 0)
+            (
+                1,
+                2,
+                0,
+                PipelineCounts {
+                    total: 3,
+                    missing: 1
+                }
+            )
         );
         assert_eq!(
             pipeline_counts(&pipelines, "library-fp", true, false),
-            (0, 2, 1)
+            (
+                0,
+                2,
+                1,
+                PipelineCounts {
+                    total: 3,
+                    missing: 2
+                }
+            )
         );
         Ok(())
+    }
+
+    #[test]
+    fn status_parser_accepts_older_builds_without_known_counts() {
+        let legacy = Counts::parse("CACHE_STATUS 4 5 6 7 1 1").unwrap();
+        assert!(legacy.known.is_none());
+        let counts = Counts {
+            known: Some(PipelineCounts {
+                total: 8,
+                missing: 2,
+            }),
+            ..legacy
+        };
+        assert_eq!(Counts::parse(&counts.line()), Some(counts));
     }
 }

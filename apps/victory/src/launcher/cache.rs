@@ -9,6 +9,85 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use victory_hle::known_pipelines as known;
 
+use super::status::Counts;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CheckedCache {
+    pub(super) shaders_fresh: bool,
+    pub(super) shaders_any: bool,
+    pub(super) shaders_count: usize,
+    pub(super) used: PipelineCounts,
+    pub(super) known: PipelineCounts,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PipelineCounts {
+    pub(super) total: usize,
+    pub(super) missing: usize,
+}
+
+impl CheckedCache {
+    pub(super) fn parse(line: &str) -> Option<Self> {
+        let fields = line
+            .strip_prefix("CACHE_STATUS ")?
+            .split_whitespace()
+            .filter_map(|field| field.split_once('='))
+            .collect::<std::collections::HashMap<_, _>>();
+        let flag = |key| match *fields.get(key)? {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        };
+        let number = |key| fields.get(key)?.parse::<usize>().ok();
+        let pipelines = |total, missing| {
+            let counts = PipelineCounts {
+                total: number(total)?,
+                missing: number(missing)?,
+            };
+            (counts.missing <= counts.total).then_some(counts)
+        };
+        Some(Self {
+            shaders_fresh: flag("shaders_fresh")?,
+            shaders_any: flag("shaders_any")?,
+            shaders_count: number("shaders_count")?,
+            used: pipelines("used_total", "used_missing")?,
+            known: pipelines("known_total", "known_missing")?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CacheHealth {
+    Checked(CheckedCache),
+    Approximate(Counts),
+}
+
+impl CacheHealth {
+    pub(super) fn needs_translate(self) -> bool {
+        match self {
+            Self::Checked(c) => !c.shaders_fresh,
+            Self::Approximate(c) => c.translated < c.shaders,
+        }
+    }
+
+    pub(super) fn used(self) -> PipelineCounts {
+        match self {
+            Self::Checked(c) => c.used,
+            Self::Approximate(c) => PipelineCounts {
+                total: c.used,
+                missing: c.warm_missing,
+            },
+        }
+    }
+
+    pub(super) fn known(self) -> Option<PipelineCounts> {
+        match self {
+            Self::Checked(c) => Some(c.known),
+            Self::Approximate(c) => c.known,
+        }
+    }
+}
+
 const PREFIX: &str = "cache-build-";
 const PRUNE_PENDING: &str = ".prune-pending";
 const REPARSE_POINT: u32 = 0x400;
@@ -204,6 +283,39 @@ mod tests {
     const OLD: &str = "0123456789abcdef";
     const NEW: &str = "fedcba9876543210";
     const USED: &str = "11111111111111111111111111111111";
+
+    #[test]
+    fn parses_warm_check_status_in_any_order() {
+        let line = "CACHE_STATUS fp=abc used_missing=12 shaders_count=15000 known_total=9000 shaders_fresh=1 shaders_any=1 used_total=45 known_missing=72";
+        let counts = CheckedCache::parse(line).unwrap();
+        assert!(counts.shaders_fresh && counts.shaders_any);
+        assert_eq!(counts.shaders_count, 15_000);
+        assert_eq!(
+            counts.used,
+            PipelineCounts {
+                total: 45,
+                missing: 12
+            }
+        );
+        assert_eq!(
+            counts.known,
+            PipelineCounts {
+                total: 9000,
+                missing: 72
+            }
+        );
+        assert!(!CacheHealth::Checked(counts).needs_translate());
+    }
+
+    #[test]
+    fn warm_check_rejects_incomplete_or_invalid_status() {
+        let line = "CACHE_STATUS shaders_fresh=0 shaders_any=0 shaders_count=0 used_total=0 used_missing=0 known_total=0 known_missing=0 fp=abc";
+        assert!(CacheHealth::Checked(CheckedCache::parse(line).unwrap()).needs_translate());
+        assert!(CheckedCache::parse("CACHE_STATUS 0 0 0 0 0 1").is_none());
+        assert!(CheckedCache::parse(&line.replace("shaders_fresh=0", "shaders_fresh=2")).is_none());
+        assert!(CheckedCache::parse(&line.replace("used_missing=0", "used_missing=1")).is_none());
+        assert!(CheckedCache::parse(&line.replace("known_missing=0", "")).is_none());
+    }
 
     #[test]
     fn build_id_hashes_the_file_contents() -> Result<()> {

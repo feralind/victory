@@ -33,13 +33,14 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::choices::{
-    AMBIENT_FILTER, Build, COPIES, CPU_SETS, Choices, DESCRIPTORS, DSP_PHONE_FIX, FG_SENT_AHEAD,
-    MEMORY, NO_ECOQOS, PIPELINES, SAFE_GROUPS, SKIP_BINK, SUBMISSIONS, SUBMIT_SPLIT, Switches,
-    TEXTURES, THIN, TITLE_PRIORITIES, game_path, same_path,
+    AMBIENT_FILTER, Build, CARD_AWAKE, COPIES, CPU_SETS, Choices, DESCRIPTORS, DSP_PHONE_FIX,
+    DSTORAGE_LOG_PATH, Env, FG_SENT_AHEAD, FILL_GPU_STAGE_VERIFY, LIGHT_LOG, MEMORY, NO_ECOQOS,
+    PIPELINES, SAFE_GROUPS, SKIP_BINK, SUBMISSIONS, SUBMIT_SPLIT, Switches, TEXTURE_NO_WAIT,
+    TEXTURES, THIN, TITLE_PRIORITIES, extra, game_path, same_path,
 };
 use super::{
-    BUSY, CANCELLED_CODE, Cache, Capabilities, Counts, Job, Launch, Progress, TITLE, build_cache,
-    cancel, fmt_num, keep, start, wide,
+    BUSY, CANCELLED_CODE, Cache, CacheHealth, Capabilities, Job, Launch, Progress, TITLE,
+    build_cache, cancel, fmt_num, keep, start, wide,
 };
 
 /// A job is over: its exit code, and what it was.
@@ -146,6 +147,17 @@ enum What {
     MarkKey,
     Spike,
     LogLevel,
+    Dred,
+    StorageLog,
+    TextureBudget,
+    PipelineWait,
+    ThinBake,
+    ImmediateUploads,
+    AmbientStrength,
+    AmbientReflect,
+    GlassReflect,
+    ParticleKnee,
+    UiFit,
     Toggle(Switches),
     Safe,
     Defaults,
@@ -378,291 +390,435 @@ const WIDGETS: &[Widget] = &[
         "Ray-traced lighting",
         466,
         38,
-        "Allow the game to build acceleration structures for its ray-traced lighting.",
+        "Allow the game to build ray-tracing geometry. Turn off Skip ray checks without ray tracing in Picture Fixes before enabling this.",
+    ),
+    row(
+        What::Cap,
+        Tab::Performance,
+        Kind::Step,
+        "Frame interval",
+        87,
+        23,
+        "Sets the target time between real game frames. A longer interval caps FPS lower and can give the CPU and GPU more breathing room. Generated frames are extra, and a higher cap cannot make a slow scene run faster.",
     ),
     row(
         What::Toggle(CPU_SETS),
         Tab::Performance,
         Kind::Switch,
-        "CPU sets",
-        88,
-        27,
-        "Put game, streaming and submit work on P-cores and background work on E-cores.",
+        "Use faster CPU cores for play",
+        110,
+        23,
+        "On CPUs with fast and efficiency cores, keeps the game, streaming and GPU submission work on the fast cores and gives background tasks the efficiency cores. It may help uneven frame times. Scheduling results vary by CPU.",
     ),
     row(
         What::Toggle(NO_ECOQOS),
         Tab::Performance,
         Kind::Switch,
-        "Disable EcoQoS",
-        117,
-        27,
-        "Keep Windows from assigning the game's threads to its power-saving mode.",
+        "Favor speed over CPU power saving",
+        133,
+        23,
+        "Asks Windows for HighQoS for the game and timing-sensitive workers. It can reduce power-saving delays while playing and may use more power.",
     ),
     row(
         What::Toggle(TITLE_PRIORITIES),
         Tab::Performance,
         Kind::Switch,
         "Normal streaming priority",
-        146,
-        27,
-        "Raise the game's streaming threads to normal priority.",
+        156,
+        23,
+        "Raises below-normal game threads to normal Windows priority. Textures such as police uniforms can arrive sooner under load. Streaming can compete with other game work for CPU time.",
     ),
     row(
         What::Toggle(FG_SENT_AHEAD),
         Tab::Performance,
         Kind::Switch,
         "Frame generation send-ahead",
-        175,
-        27,
-        "Let frame generation presents proceed without waiting for all GPU work every frame.",
+        179,
+        23,
+        "Lets supported frame generation present without waiting for all earlier GPU work to finish. It can reduce waits with frame generation on. Switch it off if frame generation is unstable on your setup.",
     ),
     row(
         What::Toggle(SUBMIT_SPLIT),
         Tab::Performance,
         Kind::Switch,
         "Split GPU submission",
-        204,
-        27,
-        "Move recording and sending to a separate thread while the submit lane prepares the next list.",
+        202,
+        23,
+        "Uses a separate thread to send prepared work to the GPU while the next batch is prepared. This can reduce gaps in rendering and uses another worker. It needs the relay and its copy queue.",
     ),
     row(
         What::Toggle(THIN),
         Tab::Performance,
         Kind::Switch,
-        "Thin command lists",
-        233,
-        27,
-        "Use the thin translator and allow joined command lists to have eight parts.",
+        "Threaded rendering commands",
+        225,
+        23,
+        "Records the game's draw commands for worker threads to translate. Joining submissions can reduce CPU work between draws. This changes work order, so the decoration bake fix can matter if you see noisy clothing.\n\nIncludes thin command lists and a limit of 8 joined submission parts.",
     ),
     row(
         What::Toggle(SUBMISSIONS),
         Tab::Performance,
         Kind::Switch,
         "Submission and indirect batches",
-        262,
-        27,
-        "Configure relay, wide back, indirect windows and batches, submit-time descriptor sync and card wake.",
+        248,
+        23,
+        "Overlaps GPU readbacks and batches related draw work to reduce CPU waits. Timing gains vary by scene and a change affects several paths at once.\n\nIncludes relay stage 2, wider readbacks, indirect draw windows, indirect batch mode 2, and descriptor sync at submit.",
+    ),
+    row(
+        What::Toggle(CARD_AWAKE),
+        Tab::Performance,
+        Kind::Switch,
+        "Keep GPU clocks up",
+        271,
+        23,
+        "Runs a small compute job in gaps between submissions to keep the GPU from downclocking. This can help GPU work start faster. It can raise reported GPU use, power draw and heat, including in menus.",
     ),
     row(
         What::Toggle(COPIES),
         Tab::Performance,
         Kind::Switch,
         "Copies and uploads",
-        291,
-        27,
-        "Configure copy joining, relay, card steps and rehashing, map threads, upload-ahead and the card buffer threshold.",
+        294,
+        23,
+        "Groups transfers and uses the GPU or background workers for some copies and uploads. This can reduce stalls while scenery loads, with more overlap and extra temporary memory in some paths.\n\nIncludes joined copies, relay copy queue, card steps mode 2 and learning, joined rehash ranges, single-thread page mapping, upload-ahead and the 64 KiB card buffer threshold.",
+    ),
+    row(
+        What::Toggle(TEXTURE_NO_WAIT),
+        Tab::Performance,
+        Kind::Switch,
+        "Avoid waiting for texture memory",
+        317,
+        23,
+        "If the game is remapping memory, texture refreshes try a Windows read instead of stalling on the lock. This can cut streaming hitches. That read costs more per byte, and a texture may update a frame later if a page is missing.",
     ),
     row(
         What::Toggle(TEXTURES),
         Tab::Performance,
         Kind::Switch,
-        "Texture streaming",
-        320,
-        27,
-        "Enable no-wait uploads, fast page queries and texture notices using GPU copies and DirectStorage completions.",
+        "Texture streaming optimizations",
+        340,
+        23,
+        "Uses faster page checks and tells the renderer when texture data has been copied or streamed. This can reduce refresh work and help updates reach the screen. The speed difference varies with what the game streams.\n\nIncludes fast page queries, GPU copy source notices, and DirectStorage completion notices.",
     ),
     row(
         What::Toggle(DESCRIPTORS),
         Tab::Performance,
         Kind::Switch,
-        "Port descriptors and constants",
-        349,
-        27,
-        "Use the port's descriptor, constant, private and constant-buffer view paths.",
+        "GPU resource lookup optimizations",
+        363,
+        23,
+        "Tracks changed resource slots and reads some game buffers in place instead of copying them. This can reduce CPU work, with results depending on the driver. Changing buffer translation can require fresh shaders.\n\nIncludes descriptor tracking, in-place constants, Wine-only private memory and raw constant-buffer views.",
     ),
     row(
         What::Toggle(PIPELINES),
         Tab::Performance,
         Kind::Switch,
-        "Pipeline recording and warm library",
-        378,
-        27,
-        "Record title pipeline inputs, let new pipelines wait briefly and checkpoint the host library during a warm.",
+        "Record and save rendering pipelines",
+        386,
+        23,
+        "Records pipelines seen during play and saves the host pipeline library during warming. Warming can reduce first-use hitches on later runs. Recording and saving use disk space and write files.\n\nIncludes the pipeline book and warm library checkpoints.",
+    ),
+    row(
+        What::PipelineWait,
+        Tab::Performance,
+        Kind::Step,
+        "Pipeline wait budget",
+        409,
+        23,
+        "Sets how long all threads together may wait for new rendering pipelines per real frame. A shorter wait can reduce hitches, but some effects or objects may be skipped until their pipeline finishes. Warming helps avoid that trade-off.",
     ),
     row(
         What::Toggle(MEMORY),
         Tab::Performance,
         Kind::Switch,
-        "Memory and texture budgets",
-        407,
-        27,
-        "Use 16 MiB physical sections, guard against the live VRAM budget and allow textures up to 94% of the budget.",
+        "Video memory safeguards",
+        432,
+        23,
+        "Limits optional GPU work when video memory is tight and splits the game's memory backing into smaller sections. It can ease memory pressure and mapping stalls. The effect depends on your system.\n\nIncludes the live VRAM budget guard and 16 MiB memory sections.",
     ),
     row(
-        What::Toggle(THIN_BAKE),
+        What::TextureBudget,
+        Tab::Performance,
+        Kind::Step,
+        "Texture memory budget",
+        455,
+        23,
+        "Sets the share of the GPU's current memory budget available to streamed texture copies. A higher percentage leaves fewer textures waiting and less room for other GPU resources. A lower value can help when video memory is crowded.",
+    ),
+    row(
+        What::ThinBake,
         Tab::Fixes,
-        Kind::Switch,
-        "Thin bake",
-        104,
-        34,
-        "Bake two stages of thin command lists.",
+        Kind::Step,
+        "Decoration bake order",
+        87,
+        25,
+        "Keeps textures in the right order when clothing details are baked with threaded rendering on. Mode 1 waits for the current list and mode 2 also waits for earlier lists. This can prevent blocks of colored noise on clothes, at the cost of some parallel work. Mode 2 is available if you see that glitch.",
     ),
     row(
         What::Toggle(RENDER_XOR),
         Tab::Fixes,
         Kind::Switch,
-        "Render XOR",
-        141,
-        34,
-        "Enable the upstream render XOR fix.",
+        "Ocean height map fix",
+        112,
+        25,
+        "Corrects how the ocean height map is reconstructed from GPU data. This targets water rendering errors. The runtime does not give a measured FPS cost.",
     ),
     row(
-        What::Toggle(UNORDERED_NOW),
+        What::ImmediateUploads,
         Tab::Fixes,
-        Kind::Switch,
-        "Immediate unordered uploads",
-        178,
-        34,
-        "Refresh small unordered uploads immediately, up to 1024 KiB.",
+        Kind::Step,
+        "Early upload size limit",
+        137,
+        25,
+        "Creates small textures as soon as their graphics view is written. They can be ready for draws that would otherwise see late texture data. Raising the limit does more upload work up front.",
     ),
     row(
         What::Toggle(UP_SHORE),
         Tab::Fixes,
         Kind::Switch,
-        "Shore rendering",
-        215,
-        34,
-        "Enable the upstream shore rendering fix.",
+        "Shore and terrain mesh fix",
+        162,
+        25,
+        "Accepts the game's one-dimensional terrain mesh commands even when two unused dimensions are zero. Affected shore or terrain geometry can draw again. The runtime does not give a measured FPS cost.",
     ),
     row(
         What::Toggle(TEXTURE_BASELINE),
         Tab::Fixes,
         Kind::Switch,
-        "Texture write baseline",
-        252,
-        34,
-        "Track the baseline when the title writes a texture.",
+        "Texture upload comparison fix",
+        187,
+        25,
+        "Compares texture memory to the bytes staged for upload so later changes can be detected. That helps prevent stale textures. It adds upload tracking, and the runtime does not give a measured FPS cost.",
     ),
     row(
         What::Toggle(TEXTURE_UNSENT),
         Tab::Fixes,
         Kind::Switch,
-        "Unsent texture writes",
-        289,
-        34,
-        "Account for texture writes on lists waiting to be sent.",
+        "Retry textures from queued draws",
+        212,
+        25,
+        "Rechecks a texture upload if a decoration bake got ahead of the draw list that was meant to upload it. This helps prevent stale textures in baked details and can add a retry.",
     ),
     row(
         What::Toggle(TEXTURE_COPIES),
         Tab::Fixes,
         Kind::Switch,
-        "Texture card copies",
-        326,
-        34,
-        "Track texture copies made on the GPU.",
+        "Protect textures copied by GPU",
+        237,
+        25,
+        "Keeps a later game-memory upload from overwriting a texture the GPU already updated. This can prevent an older texture from returning. The runtime does not give a measured FPS cost.",
     ),
     row(
         What::Toggle(RAW_TWIN_BOUNDS),
         Tab::Fixes,
         Kind::Switch,
-        "Raw twin bounds",
-        363,
-        34,
-        "Limit raw constant-buffer twins to the valid source range.",
+        "Shader buffer bounds fix",
+        262,
+        25,
+        "Keeps raw shader views inside their buffers and aligned for Windows. It guards against invalid buffer reads. The runtime does not identify a specific on-screen symptom or FPS cost for this check.",
+    ),
+    row(
+        What::Toggle(RAW_VIEW_FIX),
+        Tab::Fixes,
+        Kind::Switch,
+        "Disappearing trees fix",
+        287,
+        25,
+        "Lets Windows patch temporary shader buffer views before the GPU uses them. This prevents a known case of trees blinking out when the game checks which trees to draw. The runtime does not give a measured FPS cost.",
     ),
     row(
         What::AmbientFilter,
         Tab::Fixes,
         Kind::Step,
-        "Ambient light filter",
-        430,
-        34,
-        "Filter stray green and magenta light probes. The third option also filters blue probes.",
+        "Ambient light color filter",
+        312,
+        25,
+        "Filters unusually colored light probes. Green + magenta removes those color casts and the third option also filters blue. Stronger filtering can remove some deliberate blue lighting.",
+    ),
+    row(
+        What::AmbientStrength,
+        Tab::Fixes,
+        Kind::Step,
+        "Ambient light strength",
+        337,
+        25,
+        "With ray tracing off, blends in an estimate of indirect light from visible surfaces. Higher values strengthen that light in dark areas. The estimate uses GPU work, and changing the strength can change the look of a scene.",
+    ),
+    row(
+        What::AmbientReflect,
+        Tab::Fixes,
+        Kind::Step,
+        "Surface reflection brightness",
+        362,
+        25,
+        "Caps reflections on surfaces such as glossy floors and eyes relative to the ambient light estimate. This can tame overly bright indoor reflections. Lower values darken them more. The cap uses a GPU pass and applies with ambient lighting on and ray tracing off.",
+    ),
+    row(
+        What::GlassReflect,
+        Tab::Fixes,
+        Kind::Step,
+        "Glass reflection brightness",
+        387,
+        25,
+        "Optionally caps glass reflections relative to the ambient light estimate. It can dim bright reflections in windows, including outdoors, and uses extra GPU work when active. It applies with ambient lighting on and ray tracing off.",
+    ),
+    row(
+        What::Toggle(BVH_MISS),
+        Tab::Fixes,
+        Kind::Switch,
+        "Skip ray checks without ray tracing",
+        412,
+        25,
+        "Makes ray checks immediately miss without reading scene geometry. That saves work with ray tracing off. Turn it off if you enable ray-traced lighting. Changing it needs a new shader translation.",
+    ),
+    row(
+        What::ParticleKnee,
+        Tab::Fixes,
+        Kind::Step,
+        "Soften bright indoor dust",
+        437,
+        25,
+        "Softens bright dust particles above the chosen light level. A lower threshold softens more dust and changes the console look more. Changing this option needs a new shader translation.",
+    ),
+    row(
+        What::UiFit,
+        Tab::Fixes,
+        Kind::Step,
+        "Series X menu and HUD fit",
+        462,
+        25,
+        "Uses a 4K offscreen menu and HUD canvas on Series X at lower output resolutions. It can improve how the interface fits, with larger GPU targets. Series S does not use this override.",
     ),
     row(
         What::Toggle(PHONE_AUDIO),
         Tab::Fixes,
         Kind::Switch,
         "Phone call audio",
-        468,
-        34,
-        "Restore audio from otherwise silent phone callers.",
+        487,
+        25,
+        "Makes short audio effects pass the caller's voice through with extra gain. This can restore otherwise silent calls. It bypasses the original effect on those sounds and loud peaks can clip.",
     ),
     row(
         What::SkipBink,
         Tab::Fixes,
         Kind::Step,
         "Skip Bink movies",
-        506,
-        34,
-        "Skip one-shot logo and intro movies. All also skips looping menu backgrounds.",
+        512,
+        25,
+        "Skips decoding unlooped movies, such as logos and intros. All also skips looping menu backgrounds. This can save startup time. Any skipped clips, including ones you wanted to see, will be missed.",
     ),
     row(
         What::Toggle(KBM),
         Tab::Controls,
         Kind::Switch,
         "Keyboard + mouse (F1 menu)",
-        96,
-        33,
-        "Enable keyboard and mouse input and the in-game F1 settings menu.",
+        87,
+        29,
+        "Enables keyboard and mouse input and the in-game F1 settings menu on supported builds.",
     ),
     row(
         What::Deadzone,
         Tab::Controls,
         Kind::Step,
         "Controller deadzone",
-        132,
-        33,
-        "Additional stick deadzone applied by Valhalla, from 0 to 1.",
-    ),
-    row(
-        What::Toggle(LIVE),
-        Tab::Controls,
-        Kind::Switch,
-        "Live statistics",
-        208,
-        33,
-        "Write periodic real and generated frame rates and timing to the log.",
-    ),
-    row(
-        What::MarkKey,
-        Tab::Controls,
-        Kind::Step,
-        "Mark key",
-        244,
-        33,
-        "Mark a moment in the log and save a screenshot in diagnostics builds.",
-    ),
-    row(
-        What::Spike,
-        Tab::Controls,
-        Kind::Step,
-        "Explain frame spikes",
-        280,
-        33,
-        "Log a frame breakdown when a real frame exceeds this many milliseconds.",
-    ),
-    row(
-        What::LogLevel,
-        Tab::Controls,
-        Kind::Step,
-        "Log filter",
-        316,
-        33,
-        "Set the default tracing filter or a standard log level. Use More for a custom tracing filter.",
+        117,
+        29,
+        "Adds a deadzone to the sticks. Raise it if the camera drifts. A larger value reduces fine control near the center.",
     ),
     row(
         What::Toggle(PANEL),
         Tab::Controls,
         Kind::Switch,
         "On-screen performance numbers",
-        352,
-        33,
-        "Show the in-game performance panel.",
+        147,
+        29,
+        "Shows the in-game performance panel. Turn it off for a clean view.",
+    ),
+    row(
+        What::MarkKey,
+        Tab::Controls,
+        Kind::Step,
+        "Mark key",
+        177,
+        29,
+        "Press this key to record a moment and queue a screenshot in diagnostics builds. The Light log filter keeps the F9 marker line with minimal routine logging.",
+    ),
+    row(
+        What::Toggle(LIVE),
+        Tab::Controls,
+        Kind::Switch,
+        "Log live performance statistics",
+        207,
+        29,
+        "Collects timings and writes a summary about once a second. It adds timing work and periodic log writes while playing.",
+    ),
+    row(
+        What::Spike,
+        Tab::Controls,
+        Kind::Step,
+        "Explain frame spikes",
+        237,
+        29,
+        "Records detailed timings and checks video memory after a frame exceeds the selected threshold. This adds profiling and log work, especially with frequent slow frames.",
+    ),
+    row(
+        What::LogLevel,
+        Tab::Controls,
+        Kind::Step,
+        "Log detail",
+        267,
+        29,
+        "Light keeps warnings and errors plus the F9 mark and any enabled frame diagnostics. Info, Debug and Trace can produce many more CPU and disk writes. Debug and Trace need a diagnostics build.",
+    ),
+    row(
+        What::Dred,
+        Tab::Controls,
+        Kind::Step,
+        "GPU crash diagnostics (DRED)",
+        297,
+        29,
+        "Off is cheapest for play. Faults tracks GPU page fault data. Light also tracks which lists stopped, and Full can add per-command tracking. Crash detail can cost frame time.",
+    ),
+    row(
+        What::StorageLog,
+        Tab::Controls,
+        Kind::Step,
+        "DirectStorage request log",
+        327,
+        29,
+        "Writes a separate log of streaming requests and completions. It adds logging work and disk writes while the game streams data.",
+    ),
+    row(
+        What::Toggle(FILL_VERIFY),
+        Tab::Controls,
+        Kind::Switch,
+        "Check GPU fill staging (debug)",
+        357,
+        29,
+        "Compares normal GPU fill data with an extra staged readback, even when fill staging is off. This adds CPU and GPU work and can reduce FPS.",
+    ),
+    row(
+        What::Toggle(NARROW_VERIFY),
+        Tab::Controls,
+        Kind::Switch,
+        "Check narrow fill waits (debug)",
+        387,
+        29,
+        "With narrow fill waits enabled, compares their data after a full wait. This can reintroduce long waits and reduce FPS.",
     ),
     button(
         What::Safe,
         Scope::Tab(Tab::Performance),
         "SAFE SETTINGS",
-        [42, 476, 312, 38],
-        "Disable experimental render and scheduling paths while keeping memory budgets and picture fixes.",
+        [42, 495, 312, 38],
+        "Disable experimental render and scheduling paths for troubleshooting. It may lower performance. Use Restore Defaults to return to recommended play settings.",
     ),
     button(
         What::Defaults,
         Scope::Tab(Tab::Performance),
         "RESTORE DEFAULTS",
-        [370, 476, 312, 38],
-        "Restore the Slaktarn-Port profile. Keeps the game and log locations and the old-cache preference.",
+        [370, 495, 312, 38],
+        "Restore recommended values for play. Keeps the selected build, game and log locations, and the old-cache preference.",
     ),
     button(
         What::Browse,
@@ -700,28 +856,28 @@ const WIDGETS: &[Widget] = &[
         What::Shaders,
         Scope::Tab(Tab::Tools),
         "TRANSLATE",
-        [42, 378, 204, 40],
-        "Translate the game's shader archives ahead of time.",
+        [42, 416, 204, 33],
+        "Translate game shaders ahead of play.",
     ),
     button(
         What::Warm,
         Scope::Tab(Tab::Tools),
         "WARM USED",
-        [260, 378, 204, 40],
-        "Compile the pipelines earlier runs drew with.",
+        [260, 416, 204, 33],
+        "Prepare pipelines seen in play.",
     ),
     button(
         What::WarmAll,
         Scope::Tab(Tab::Tools),
         "WARM ALL",
-        [478, 378, 204, 40],
-        "Compile all recorded pipelines in the current build's book.",
+        [478, 416, 204, 33],
+        "Prepare all recorded (optional).",
     ),
     button(
         What::ToolsLogs,
         Scope::Tab(Tab::Tools),
         "OPEN LOGS FOLDER",
-        [42, 482, 240, 38],
+        [42, 494, 240, 38],
         "Open the folder containing launcher and game logs.",
     ),
     Widget {
@@ -743,14 +899,16 @@ const WIDGETS: &[Widget] = &[
 
 const BORDERLESS: Switches = &[("VICTORY_FULLSCREEN", "borderless", "")];
 const RAY_TRACING: Switches = &[("VICTORY_BVH_BUILDER", "1", "0")];
-const THIN_BAKE: Switches = &[("VICTORY_THIN_BAKE", "2", "")];
 const RENDER_XOR: Switches = &[("VICTORY_RENDER_XOR", "1", "")];
-const UNORDERED_NOW: Switches = &[("VICTORY_UNORDERED_NOW_KB", "1024", "")];
 const UP_SHORE: Switches = &[("VICTORY_UP_SHORE", "1", "")];
 const TEXTURE_BASELINE: Switches = &[("VICTORY_UP_TEXTURE_WRITE_BASELINE", "1", "")];
 const TEXTURE_UNSENT: Switches = &[("VICTORY_UP_TEXTURE_UNSENT", "1", "")];
 const TEXTURE_COPIES: Switches = &[("VICTORY_UP_TEXTURE_CARD_COPIES", "1", "")];
 const RAW_TWIN_BOUNDS: Switches = &[("VICTORY_UP_RAW_TWIN_BOUNDS", "1", "")];
+const RAW_VIEW_FIX: Switches = &[("VICTORY_RAW_VIEW_FIX", "1", "0")];
+const BVH_MISS: Switches = &[("VICTORY_BVH_MISS", "1", "0")];
+const FILL_VERIFY: Switches = &[(FILL_GPU_STAGE_VERIFY, "1", "0")];
+const NARROW_VERIFY: Switches = &[("VICTORY_FILL_NARROW_VERIFY", "1", "0")];
 const PHONE_AUDIO: Switches = &[(DSP_PHONE_FIX, "1", "0")];
 const KBM: Switches = &[("VICTORY_KBM", "1", "0")];
 const LIVE: Switches = &[("VICTORY_LIVE", "1", "0")];
@@ -767,7 +925,7 @@ struct State {
     current: String,
     cache: Option<Cache>,
     capabilities: Option<Capabilities>,
-    counts: Option<Counts>,
+    health: Option<CacheHealth>,
     cache_error: Option<String>,
     cache_revision: usize,
     checking_cache: bool,
@@ -818,6 +976,7 @@ const CAPS: &[(&str, &str)] = &[
     ("20", "20 ms (50 fps)"),
     ("16.667", "16.667 ms (60 fps)"),
     ("8.333", "8.333 ms (120 fps)"),
+    ("0", "Uncapped"),
 ];
 
 const OUTPUTS: &[(&str, &str)] = &[
@@ -849,6 +1008,90 @@ fn step_options(what: What) -> (&'static str, &'static [(&'static str, &'static 
         ),
         What::Output => ("VICTORY_OUTPUT", OUTPUTS),
         What::Cap => ("VICTORY_FRAME_INTERVAL_MS", CAPS),
+        What::TextureBudget => (
+            "VICTORY_TEXTURE_ROOM_PERCENT",
+            &[
+                ("", "Runtime default (90%)"),
+                ("70", "70%"),
+                ("80", "80%"),
+                ("90", "90%"),
+                ("94", "94%"),
+                ("97", "97%"),
+            ],
+        ),
+        What::PipelineWait => (
+            "VICTORY_PIPELINE_WAIT_MS",
+            &[
+                ("", "Runtime default (500 ms)"),
+                ("0", "No waiting"),
+                ("10", "10 ms"),
+                ("20", "20 ms"),
+                ("30", "30 ms"),
+                ("50", "50 ms"),
+                ("100", "100 ms"),
+            ],
+        ),
+        What::ThinBake => (
+            "VICTORY_THIN_BAKE",
+            &[
+                ("0", "Off"),
+                ("1", "1 · Current list"),
+                ("2", "2 · Include earlier lists"),
+            ],
+        ),
+        What::ImmediateUploads => (
+            "VICTORY_UNORDERED_NOW_KB",
+            &[
+                ("0", "Off"),
+                ("256", "256 KiB"),
+                ("512", "512 KiB"),
+                ("1024", "1024 KiB"),
+                ("2048", "2048 KiB"),
+            ],
+        ),
+        What::AmbientStrength => (
+            "VICTORY_AMBIENT",
+            &[
+                ("0", "Off"),
+                ("0.4", "40%"),
+                ("0.6", "60%"),
+                ("0.8", "80%"),
+                ("1", "100%"),
+            ],
+        ),
+        What::AmbientReflect => (
+            "VICTORY_AMBIENT_REFLECT",
+            &[
+                ("off", "Off"),
+                ("0.5", "0.5× ambient light"),
+                ("1", "1× ambient light"),
+                ("1.5", "1.5× ambient light"),
+                ("2", "2× ambient light"),
+            ],
+        ),
+        What::GlassReflect => (
+            "VICTORY_REFLECT_GLASS",
+            &[
+                ("off", "Off"),
+                ("", "Match surface reflections"),
+                ("0.5", "0.5× ambient light"),
+                ("1", "1× ambient light"),
+                ("2", "2× ambient light"),
+            ],
+        ),
+        What::ParticleKnee => (
+            "VICTORY_PARTICLE_KNEE",
+            &[
+                ("", "Off"),
+                ("0.01", "0.01"),
+                ("0.05", "0.05"),
+                ("0.1", "0.10"),
+                ("0.25", "0.25"),
+                ("0.5", "0.50"),
+                ("1", "1.00"),
+            ],
+        ),
+        What::UiFit => ("VICTORY_UI_FIT", &[("0", "Off"), ("4", "4K UI canvas")]),
         What::Console => (
             "",
             &[("series-x", "Xbox Series X"), ("series-s", "Xbox Series S")],
@@ -891,6 +1134,7 @@ fn step_options(what: What) -> (&'static str, &'static [(&'static str, &'static 
             "VICTORY_LOG",
             &[
                 ("", "Runtime default"),
+                (LIGHT_LOG, "Light"),
                 (
                     "warn,victory_gpu=info,victory_hle::modules::fidelityfx=info",
                     "Slaktarn-Port filter",
@@ -903,8 +1147,45 @@ fn step_options(what: What) -> (&'static str, &'static [(&'static str, &'static 
                 ("off", "Off"),
             ],
         ),
+        What::Dred => (
+            "VICTORY_D3D12_DRED",
+            &[
+                ("0", "Off"),
+                ("faults", "Page faults"),
+                ("light", "Light"),
+                ("1", "Full"),
+            ],
+        ),
+        What::StorageLog => (
+            "VICTORY_DSTORAGE_LOG",
+            &[("", "Off"), (DSTORAGE_LOG_PATH, "Per-run log")],
+        ),
         _ => ("", &[]),
     }
+}
+
+fn step_value(what: What, value: &str) -> &str {
+    match (what, value) {
+        (
+            What::ThinBake
+            | What::ImmediateUploads
+            | What::UiFit
+            | What::AmbientStrength
+            | What::Dred,
+            "",
+        ) => "0",
+        (What::AmbientStrength, "off") => "0",
+        (What::AmbientReflect, "") => "1",
+        (What::AmbientReflect | What::GlassReflect, "0") => "off",
+        _ => value,
+    }
+}
+
+fn step_index(options: &[(&str, &str)], value: &str) -> Option<usize> {
+    let number = value.parse::<f64>().ok();
+    options.iter().position(|&(key, _)| {
+        key == value || number.is_some_and(|n| key.parse::<f64>().ok() == Some(n))
+    })
 }
 
 fn values(what: What, c: &Choices) -> (Vec<String>, usize) {
@@ -922,19 +1203,13 @@ fn values(what: What, c: &Choices) -> (Vec<String>, usize) {
         }
         What::Fsr if c.get(SCALE).is_empty() => "0.6667",
         What::Framegen | What::AmbientFilter | What::SkipBink if c.get(key).is_empty() => "0",
-        _ => c.get(key),
+        _ => step_value(what, c.get(key)),
     };
     let mut values = options
         .iter()
         .map(|&(_, label)| label.to_owned())
         .collect::<Vec<_>>();
-    if let Some(i) = options.iter().position(|&(v, _)| {
-        v == current
-            || v.parse::<f64>()
-                .ok()
-                .zip(current.parse::<f64>().ok())
-                .is_some_and(|(a, b)| a == b)
-    }) {
+    if let Some(i) = step_index(options, current) {
         (values, i)
     } else {
         values.push(current.to_owned());
@@ -966,9 +1241,51 @@ fn is_on(what: What, c: &Choices) -> bool {
     }
 }
 
+fn recommendation(w: &Widget, c: &Choices) -> Option<(&'static str, bool)> {
+    if !matches!(
+        w.scope,
+        Scope::Tab(Tab::Performance | Tab::Fixes | Tab::Controls)
+    ) {
+        return None;
+    }
+    if let What::Toggle(group) = w.what {
+        let recommended_on = group
+            .iter()
+            .all(|&(key, on, _)| Choices::recommended(key) == on);
+        let matches = group
+            .iter()
+            .all(|&(key, _, _)| c.get(key) == Choices::recommended(key));
+        return Some((if recommended_on { "On" } else { "Off" }, matches));
+    }
+    let (key, options) = step_options(w.what);
+    let recommended = step_value(w.what, Choices::recommended(key));
+    let index = step_index(options, recommended)?;
+    let current = step_value(w.what, c.get(key));
+    Some((
+        options[index].1,
+        step_index(options, current) == Some(index),
+    ))
+}
+
+fn row_keys(what: What) -> Vec<&'static str> {
+    match what {
+        What::Toggle(group) => group.iter().map(|&(key, _, _)| key).collect(),
+        What::Fsr => vec![SCALE, UPSCALER],
+        _ => {
+            let key = step_options(what).0;
+            if key.is_empty() {
+                Vec::new()
+            } else {
+                vec![key]
+            }
+        }
+    }
+}
+
 fn usable(what: What, s: &State) -> bool {
     let idle = !BUSY.load(Ordering::Acquire);
     match what {
+        what if !step_options(what).1.is_empty() => idle,
         What::Play => idle || s.progress.is_some(),
         What::Shaders | What::Warm | What::WarmAll => {
             idle && s.capabilities.is_some_and(|caps| {
@@ -986,19 +1303,7 @@ fn usable(what: What, s: &State) -> bool {
         | What::Browse
         | What::Toggle(_)
         | What::Prepare
-        | What::KeepOld
-        | What::Fsr
-        | What::FsrVersion
-        | What::Framegen
-        | What::Output
-        | What::Cap
-        | What::Console
-        | What::AmbientFilter
-        | What::SkipBink
-        | What::Deadzone
-        | What::MarkKey
-        | What::Spike
-        | What::LogLevel => idle,
+        | What::KeepOld => idle,
         _ => true,
     }
 }
@@ -1007,11 +1312,6 @@ fn widget_help(w: &Widget, s: &State) -> &'static str {
     match w.what {
         What::Build | What::Toggle(KBM) | What::Toggle(PANEL)
             if s.choices.build().is_some_and(Build::is_old) =>
-        {
-            OLD_BUILD_HELP
-        }
-        What::Toggle(_) | What::AmbientFilter | What::SkipBink
-            if s.tab == Tab::Fixes && s.choices.build().is_some_and(Build::is_old) =>
         {
             OLD_BUILD_HELP
         }
@@ -1569,32 +1869,66 @@ fn draw_build_picker(c: &Canvas, s: &State, w: &Widget, hot: bool) {
     );
 }
 
+fn shaders_status(health: CacheHealth, suffix: &str) -> String {
+    match health {
+        CacheHealth::Checked(c) if c.shaders_fresh => {
+            format!("Up to date ({})", fmt_num(c.shaders_count))
+        }
+        CacheHealth::Checked(c) if !c.shaders_any => "Needs translating (empty)".into(),
+        // The protocol reports the size of the last translation, not how many new entries are missing.
+        CacheHealth::Checked(_) => "Needs translating".into(),
+        CacheHealth::Approximate(_) if !health.needs_translate() => format!("Up to date{suffix}"),
+        CacheHealth::Approximate(c) => {
+            format!(
+                "{} need translating{suffix}",
+                fmt_num(c.shaders - c.translated)
+            )
+        }
+    }
+}
+
+fn pipeline_status(counts: super::cache::PipelineCounts, suffix: &str) -> String {
+    if counts.total == 0 {
+        return format!("None recorded{suffix}");
+    }
+    format!(
+        "{} of {} need warming{suffix}",
+        fmt_num(counts.missing),
+        fmt_num(counts.total)
+    )
+}
+
+fn cache_action(health: CacheHealth, what: What) -> bool {
+    match what {
+        What::Shaders => health.needs_translate(),
+        What::Warm => health.used().missing > 0,
+        What::WarmAll => health.known().is_some_and(|c| c.missing > 0),
+        _ => false,
+    }
+}
+
 fn draw_cache_status(c: &Canvas, s: &State) {
     let at = [266, 451, 620, 86];
     c.round_argb(at, 4, 0xe0180f28);
     c.stroke_round_argb(at, 4, 1.0, BORDER_CRISP_ARGB);
-    let (state, colour, shaders, pipelines) = if let Some(n) = s.counts {
-        let (state, colour) = if n.translated < n.shaders {
+    let (state, colour, shaders, pipelines) = if let Some(health) = s.health {
+        let (state, colour) = if health.needs_translate() {
             ("NEEDS TRANSLATE", ORANGE)
-        } else if n.warmed < n.used {
+        } else if health.used().missing > 0 {
             ("NEEDS WARM", AMBER)
         } else {
             ("READY", TEAL)
         };
-        let suffix = if n.approx { " (approx)" } else { "" };
+        let suffix = if matches!(health, CacheHealth::Approximate(_)) {
+            " (approx)"
+        } else {
+            ""
+        };
         (
             state,
             colour,
-            format!(
-                "Shaders: {} of {} translated{suffix}",
-                fmt_num(n.translated),
-                fmt_num(n.shaders)
-            ),
-            format!(
-                "Pipelines: {} of {} used pipelines warmed (approx)",
-                fmt_num(n.warmed),
-                fmt_num(n.used)
-            ),
+            format!("Shaders: {}", shaders_status(health, suffix)),
+            format!("Used pipelines: {}", pipeline_status(health.used(), suffix)),
         )
     } else {
         let (label, detail) = if let Some(error) = &s.cache_error {
@@ -1705,7 +2039,7 @@ fn draw_home(c: &Canvas, s: &State) {
     draw_cache_status(c, s);
 }
 
-fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
+fn draw_inspector(c: &Canvas, s: &State, choices: &Choices, active_idx: Option<usize>) {
     // Vertical GTA VI divider rule between left list and right inspector.
     c.line_argb(708, TOP_H + 22, 708, BOTTOM_Y - 24, 1.0, HAIRLINE_ARGB);
 
@@ -1731,7 +2065,7 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
     // Description body.
     c.text(
         widget_help(wgt, s),
-        [x, y + 44, w, 120],
+        [x, y + 44, w, 182],
         13,
         400,
         SUBTEXT,
@@ -1739,17 +2073,17 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
     );
 
     // Contextual metadata block underneath a subtle hairline.
-    let my = y + 178;
+    let my = y + 230;
     c.line_argb(x, my, x + w, my, 1.0, HAIRLINE_ARGB);
 
     let mut meta: Vec<(&str, String, u32)> = Vec::new();
     if wgt.kind == Kind::Step {
-        let (all, at) = values(wgt.what, &s.choices);
+        let (all, at) = values(wgt.what, choices);
         if let Some(cur) = all.get(at) {
             meta.push(("CURRENT", cur.clone(), INK));
         }
     } else if wgt.kind == Kind::Switch {
-        let on = is_on(wgt.what, &s.choices);
+        let on = is_on(wgt.what, choices);
         meta.push((
             "STATE",
             if on {
@@ -1759,6 +2093,17 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
             },
             if on { ROSE } else { DIM },
         ));
+    }
+    let recommended = recommendation(wgt, choices);
+    if let Some((value, matches)) = recommended {
+        c.text(
+            &format!("Recommended: {value}"),
+            [x, my + 10, w, 24],
+            14,
+            700,
+            if matches { TEAL } else { AMBER },
+            LINE,
+        );
     }
     if s.tab == Tab::Tools
         && let Some(cache) = &s.cache
@@ -1771,7 +2116,7 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
         ));
     }
 
-    let mut ry = my + 14;
+    let mut ry = my + if recommended.is_some() { 41 } else { 14 };
     for (k, v, col) in meta {
         c.text(k, [x, ry, 130, 22], 11, 600, DIM, LINE);
         c.text(
@@ -1784,6 +2129,19 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
         );
         ry += 26;
     }
+
+    let overrides: Env = extra(&choices.extra);
+    let note = if row_keys(wgt.what)
+        .iter()
+        .any(|key| overrides.contains_key(*key))
+    {
+        "Changing this row replaces its More override."
+    } else if s.tab == Tab::Fixes && choices.build().is_some_and(Build::is_old) {
+        "Some fixes require Port or a newer build."
+    } else {
+        ""
+    };
+    c.text(note, [x, ry + 8, w, 38], 12, 400, AMBER, DT_WORDBREAK);
 
     // Compact hint footer in the inspector, tailored per tab.
     let footer_hint = match s.tab {
@@ -1800,6 +2158,79 @@ fn draw_inspector(c: &Canvas, s: &State, active_idx: Option<usize>) {
         400,
         FAINT,
         DT_WORDBREAK,
+    );
+}
+
+fn draw_tool_cache(c: &Canvas, s: &State) {
+    c.text(
+        "SHADERS & PIPELINE CACHE",
+        [42, 348, 640, 20],
+        13,
+        700,
+        INK,
+        LINE,
+    );
+    let Some(health) = s.health else {
+        let message = if let Some(error) = &s.cache_error {
+            error.as_str()
+        } else if !game_path(&s.choices).is_file() {
+            "Choose the game executable to check its cache."
+        } else {
+            "Checking which shaders and pipelines need work..."
+        };
+        c.text(message, [42, 378, 640, 24], 12, 400, SUBTEXT, LINE);
+        return;
+    };
+    let suffix = if matches!(health, CacheHealth::Approximate(_)) {
+        " (approx)"
+    } else {
+        ""
+    };
+    let known = health.known().map_or_else(
+        || "Count unavailable".to_owned(),
+        |counts| pipeline_status(counts, ""),
+    );
+    for (x, label, detail, action) in [
+        (42, "Shaders", shaders_status(health, ""), What::Shaders),
+        (
+            260,
+            "Used pipelines",
+            pipeline_status(health.used(), ""),
+            What::Warm,
+        ),
+        (478, "All known pipelines", known, What::WarmAll),
+    ] {
+        c.text(
+            &format!("{label}{suffix}"),
+            [x, 372, 204, 19],
+            13,
+            700,
+            INK,
+            LINE,
+        );
+        let colour = if cache_action(health, action) {
+            AMBER
+        } else {
+            SUBTEXT
+        };
+        c.text(&detail, [x, 392, 204, 20], 12, 400, colour, LINE);
+    }
+}
+
+fn draw_recommendation(c: &Canvas, x: i32, y: i32, h: i32, matches: bool, highlighted: bool) {
+    let (label, colour) = match (matches, highlighted) {
+        (true, true) => ("Recommended", 0x18564f),
+        (true, false) => ("Recommended", TEAL),
+        (false, true) => ("Changed", 0x764600),
+        (false, false) => ("Changed", AMBER),
+    };
+    c.text(
+        label,
+        [x + 308, y, 106, h],
+        11,
+        600,
+        colour,
+        LINE | DT_RIGHT,
     );
 }
 
@@ -1832,15 +2263,12 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
                 INK,
                 LINE,
             );
-            c.text("PRESETS", [42, 450, 640, 20], 13, 700, INK, LINE);
         }
         Tab::Fixes => {
-            c.text("PICTURE FIXES", [42, 74, 640, 22], 13, 700, INK, LINE);
-            c.text("XMEM FIXES", [42, 405, 640, 20], 13, 700, INK, LINE);
+            c.text("PICTURE FIXES", [42, 64, 640, 20], 13, 700, INK, LINE);
         }
         Tab::Controls => {
-            c.text("CONTROLS", [42, 70, 640, 20], 13, 700, INK, LINE);
-            c.text("DEBUG", [42, 182, 640, 20], 13, 700, INK, LINE);
+            c.text("CONTROLS & DEBUG", [42, 64, 640, 20], 13, 700, INK, LINE);
             c.text("MORE", [42, 442, 640, 20], 13, 700, INK, LINE);
             c.round_argb([42, 466, 640, 34], 3, 0xff00_0000 | FIELD_RGB);
             c.stroke_round_argb([42, 466, 640, 34], 3, 1.0, BORDER_CRISP_ARGB);
@@ -1867,19 +2295,10 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
             );
             c.round_argb([42, 220, 518, 34], 3, 0xff00_0000 | FIELD_RGB);
             c.stroke_round_argb([42, 220, 518, 34], 3, 1.0, BORDER_CRISP_ARGB);
-            c.text(
-                "SHADERS & PIPELINE CACHE",
-                [42, 351, 640, 22],
-                13,
-                700,
-                INK,
-                LINE,
-            );
-            c.text(&cache_summary(s), [42, 421, 640, 22], 12, 600, TEAL, LINE);
-            c.text("LOGS", [42, 455, 640, 22], 13, 700, INK, LINE);
+            draw_tool_cache(c, s);
             c.text(
                 &s.choices.logs().display().to_string(),
-                [296, 482, 386, 38],
+                [296, 494, 386, 38],
                 12,
                 400,
                 SUBTEXT,
@@ -1899,6 +2318,7 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
         })
         .or_else(|| first_inspectable(s.tab));
 
+    let choices = s.choices.configured();
     for (n, w) in WIDGETS.iter().enumerate() {
         if w.scope != Scope::Tab(s.tab) {
             continue;
@@ -1907,6 +2327,7 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
         let highlighted = active_idx == Some(n);
         let hot = on && s.hot == Some(n);
         let [x, y, wide, h] = w.at;
+        let recommended = recommendation(w, &choices);
 
         match w.kind {
             Kind::Step => {
@@ -1924,14 +2345,14 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
                 };
                 c.text(
                     w.label,
-                    [x + 12, y, 210, h],
+                    [x + 12, y, if recommended.is_some() { 290 } else { 210 }, h],
                     14,
                     if highlighted { 600 } else { 400 },
                     label_col,
                     LINE,
                 );
 
-                let (all, at) = values(w.what, &s.choices);
+                let (all, at) = values(w.what, &choices);
                 let value = all.get(at).map_or("", String::as_str);
                 let count = format!("{} / {}", at + 1, all.len().max(1));
 
@@ -1942,23 +2363,25 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
                 } else {
                     INK
                 };
-                let idx_col = if highlighted { 0x4b3b5a } else { DIM };
-                c.text(
-                    value,
-                    [x + 216, y, wide - 318, h],
-                    13,
-                    600,
-                    val_col,
-                    LINE | DT_RIGHT,
-                );
-                c.text(
-                    &count,
-                    [x + wide - 96, y, 42, h],
-                    12,
-                    400,
-                    idx_col,
-                    LINE | DT_RIGHT,
-                );
+                let value_rect = if recommended.is_some() {
+                    [x + 425, y, wide - 478, h]
+                } else {
+                    [x + 216, y, wide - 318, h]
+                };
+                c.text(value, value_rect, 13, 600, val_col, LINE | DT_RIGHT);
+                if let Some((_, matches)) = recommended {
+                    draw_recommendation(c, x, y, h, matches, highlighted);
+                } else {
+                    let idx_col = if highlighted { 0x4b3b5a } else { DIM };
+                    c.text(
+                        &count,
+                        [x + wide - 96, y, 42, h],
+                        12,
+                        400,
+                        idx_col,
+                        LINE | DT_RIGHT,
+                    );
+                }
                 c.text(
                     "\u{2039}",
                     [x + wide - 48, y - 2, 20, h],
@@ -1982,7 +2405,7 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
                 } else {
                     c.line_argb(x, y + h, x + wide, y + h, 1.0, HAIRLINE_ARGB);
                 }
-                let set = is_on(w.what, &s.choices);
+                let set = is_on(w.what, &choices);
                 let label_col = if !on {
                     if highlighted { 0x6c5e78 } else { FAINT }
                 } else if highlighted {
@@ -1992,12 +2415,25 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
                 };
                 c.text(
                     w.label,
-                    [x + 12, y, wide - 80, h],
+                    [
+                        x + 12,
+                        y,
+                        if recommended.is_some() {
+                            290
+                        } else {
+                            wide - 80
+                        },
+                        h,
+                    ],
                     14,
                     if highlighted { 600 } else { 400 },
                     label_col,
                     LINE,
                 );
+
+                if let Some((_, matches)) = recommended {
+                    draw_recommendation(c, x, y, h, matches, highlighted);
+                }
 
                 // Authentic GTA VI pill toggle (rose-pink track when ON, translucent track when OFF).
                 let track = [x + wide - 48, y + (h - 18) / 2, 36, 18];
@@ -2031,22 +2467,39 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
             }
             Kind::BuildPicker => draw_build_picker(c, s, w, hot),
             Kind::Button => {
+                let needs_work = s.health.is_some_and(|health| cache_action(health, w.what));
                 let (fill, border, fg) = if !on {
                     (0x14ffffff, HAIRLINE_SOFT_ARGB, FAINT)
                 } else if hot {
                     (0xffffffff, 0xffffffff, INK_DARK)
+                } else if needs_work {
+                    match w.what {
+                        What::Shaders => (0xff00_0000 | ORANGE, 0xff00_0000 | ORANGE, INK_DARK),
+                        What::Warm => (0xff00_0000 | AMBER, 0xff00_0000 | AMBER, INK_DARK),
+                        _ => (0x26ff_c660, 0xff00_0000 | AMBER, AMBER),
+                    }
                 } else {
                     (0x1effffff, BORDER_CRISP_ARGB, INK)
                 };
                 c.round_argb(w.at, 3, fill);
                 c.stroke_round_argb(w.at, 3, 1.0, border);
                 c.text(w.label, w.at, 12, 700, fg, LINE | DT_CENTER);
+                if matches!(w.what, What::Shaders | What::Warm | What::WarmAll) {
+                    c.text(
+                        w.help,
+                        [x, y + h + 3, wide, 20],
+                        11,
+                        400,
+                        SUBTEXT,
+                        LINE | DT_CENTER,
+                    );
+                }
             }
             _ => {}
         }
     }
 
-    draw_inspector(c, s, active_idx);
+    draw_inspector(c, s, &choices, active_idx);
 }
 
 fn draw_bottom_bar(c: &Canvas, s: &State) {
@@ -2185,7 +2638,7 @@ fn draw_bottom_bar(c: &Canvas, s: &State) {
                 .hot
                 .map(|idx| &WIDGETS[idx])
                 .filter(|w| w.what != What::StatusArea)
-                .map(|w| widget_help(w, s));
+                .map(|w| widget_help(w, s).lines().next().unwrap_or_default());
 
             let (detail, detail_col): (String, u32) = if let Some(help) = hovered_help {
                 (help.to_owned(), DIM)
@@ -2463,7 +2916,7 @@ fn again(window: HWND) {
 fn refresh_cache(window: HWND) {
     with(|s| {
         s.cache_revision = s.cache_revision.wrapping_add(1);
-        s.counts = None;
+        s.health = None;
         s.cache_error = None;
     });
     // SAFETY: a coalescing timer owned by our window.
@@ -2487,7 +2940,7 @@ fn inspect_cache(window: HWND) {
     };
     let target = window as usize;
     std::thread::spawn(move || {
-        let result = (|| -> Result<Option<Counts>> {
+        let result = (|| -> Result<Option<CacheHealth>> {
             let mut cache = build_cache(&choices)?;
             let launch = Launch::new(&choices, cache.dir.clone())?;
             let capabilities = launch.capabilities();
@@ -2510,7 +2963,7 @@ fn inspect_cache(window: HWND) {
                 unsafe { PostMessageW(target as HWND, CACHE_UPDATED, 0, 0) };
             }
             if current && game_path(&choices).is_file() {
-                return launch.counts(capabilities, false).map(Some);
+                return launch.cache_health(capabilities, false).map(Some);
             }
             Result::Ok(None)
         })();
@@ -2520,7 +2973,7 @@ fn inspect_cache(window: HWND) {
                 return true;
             }
             match result {
-                Result::Ok(counts) => s.counts = counts,
+                Result::Ok(counts) => s.health = counts,
                 Err(error) => s.cache_error = Some(format!("{error:#}")),
             }
             false
@@ -2821,9 +3274,9 @@ fn pressed(window: HWND, n: usize, x: i32, back: bool) {
             // Clicking the left arrow (`â€¹`) steps back; clicking the right arrow (`â€º`) or value steps forward.
             let left_arrow = x >= w.at[0] + w.at[2] - 50 && x < w.at[0] + w.at[2] - 26;
             let back = back || left_arrow;
-            with(|s| {
+            let edited_overrides = with(|s| {
                 s.selected = Some(n);
-                let (all, at) = values(w.what, &s.choices);
+                let (all, at) = values(w.what, &s.choices.configured());
                 let len = all.len().max(1);
                 choose(
                     w.what,
@@ -2834,14 +3287,22 @@ fn pressed(window: HWND, n: usize, x: i32, back: bool) {
                     },
                     &mut s.choices,
                 );
-            });
+                s.choices
+                    .clear_overrides(&row_keys(w.what))
+                    .then(|| s.choices.extra.clone())
+            })
+            .flatten();
+            if let Some(overrides) = edited_overrides {
+                set_text(window, EXTRA, &overrides);
+            }
         }
         Kind::Switch => {
-            with(|s| {
+            let edited_overrides = with(|s| {
                 s.selected = Some(n);
                 match w.what {
                     What::Toggle(group) => {
-                        s.choices.set_group(group, !s.choices.on(group));
+                        let current = s.choices.configured().on(group);
+                        s.choices.set_group(group, !current);
                         if SAFE_GROUPS.contains(&group) {
                             s.choices.safe = false;
                         }
@@ -2850,7 +3311,14 @@ fn pressed(window: HWND, n: usize, x: i32, back: bool) {
                     What::KeepOld => s.choices.keep_old = !s.choices.keep_old,
                     _ => {}
                 }
-            });
+                s.choices
+                    .clear_overrides(&row_keys(w.what))
+                    .then(|| s.choices.extra.clone())
+            })
+            .flatten();
+            if let Some(overrides) = edited_overrides {
+                set_text(window, EXTRA, &overrides);
+            }
         }
         Kind::Button => act(window, w.what),
     }
@@ -3275,7 +3743,7 @@ pub(super) fn run(first: Choices, current: String) -> Result<()> {
         current,
         cache: None,
         capabilities: None,
-        counts: None,
+        health: None,
         cache_error: None,
         cache_revision: 0,
         checking_cache: false,
@@ -3356,6 +3824,7 @@ pub(super) fn run(first: Choices, current: String) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::cache::{CheckedCache, PipelineCounts};
     use super::*;
 
     #[test]
@@ -3393,20 +3862,11 @@ mod tests {
     #[test]
     fn values_are_gone_through() {
         let mut c = Choices::default();
-        for what in [
-            What::Fsr,
-            What::FsrVersion,
-            What::Framegen,
-            What::Cap,
-            What::Console,
-            What::Output,
-            What::AmbientFilter,
-            What::SkipBink,
-            What::Deadzone,
-            What::MarkKey,
-            What::Spike,
-            What::LogLevel,
-        ] {
+        for what in WIDGETS
+            .iter()
+            .filter(|w| w.kind == Kind::Step)
+            .map(|w| w.what)
+        {
             let all = values(what, &c).0.len();
             for at in 0..all {
                 choose(what, at, &mut c);
@@ -3416,6 +3876,35 @@ mod tests {
         // An imported value outside the presets is shown until changed.
         c.set("VICTORY_FRAME_INTERVAL_MS", "21.000");
         assert_eq!(values(What::Cap, &c).0.last().unwrap(), "21.000");
+    }
+
+    #[test]
+    fn recommendations_follow_defaults_and_detect_partial_groups_and_overrides() {
+        let mut choices = Choices::default();
+        for widget in WIDGETS.iter().filter(|w| {
+            matches!(
+                w.scope,
+                Scope::Tab(Tab::Performance | Tab::Fixes | Tab::Controls)
+            ) && matches!(w.kind, Kind::Step | Kind::Switch)
+        }) {
+            assert!(
+                recommendation(widget, &choices).unwrap().1,
+                "{:?}",
+                widget.what
+            );
+        }
+        let widget = WIDGETS
+            .iter()
+            .find(|w| w.what == What::Toggle(SUBMISSIONS))
+            .unwrap();
+        choices.extra = "VICTORY_INDIRECT_BATCH=1".into();
+        assert_eq!(
+            recommendation(widget, &choices.configured()),
+            Some(("On", false))
+        );
+        choices.select_safe();
+        assert!(!choices.on(SUBMISSIONS));
+        assert!(choices.extra.is_empty());
     }
 
     #[test]
@@ -3450,7 +3939,6 @@ mod tests {
         }
         let dump_dir = std::env::var_os("VICTORY_LAUNCHER_SHOTS").map(std::path::PathBuf::from);
         let mut sample = Choices::default();
-        sample.exe = r"C:\Games\GTA6\game_scarlett_master.exe".into();
 
         sample.selected_build = super::super::choices::PORT_EXE.into();
         sample.builds.push(Build {
@@ -3458,15 +3946,37 @@ mod tests {
             cache: String::new(),
         });
 
+        let health = Some(CacheHealth::Checked(CheckedCache {
+            shaders_fresh: true,
+            shaders_any: true,
+            shaders_count: 15_175,
+            used: PipelineCounts {
+                total: 2_000,
+                missing: 720,
+            },
+            known: PipelineCounts {
+                total: 8_500,
+                missing: 6_900,
+            },
+        }));
+
         for tab in Tab::ALL {
+            let mut choices = sample.clone();
+            if tab == Tab::Fixes {
+                choose(What::ThinBake, 2, &mut choices);
+            }
             let state = State {
-                choices: sample.clone(),
+                choices,
                 tab,
                 hot: None,
-                selected: if tab == Tab::Fixes {
-                    WIDGETS.iter().position(|w| w.what == What::AmbientFilter)
-                } else {
-                    first_inspectable(tab)
+                selected: match tab {
+                    Tab::Performance => WIDGETS.iter().position(|w| w.what == What::Toggle(COPIES)),
+                    Tab::Fixes => WIDGETS.iter().position(|w| w.what == What::ThinBake),
+                    Tab::Controls => WIDGETS
+                        .iter()
+                        .position(|w| w.what == What::Toggle(FILL_VERIFY)),
+                    Tab::Tools => WIDGETS.iter().position(|w| w.what == What::Warm),
+                    _ => first_inspectable(tab),
                 },
                 status: "Ready.".into(),
                 current: r"C:\Valhalla\target\diag\valhalla.exe".into(),
@@ -3476,14 +3986,7 @@ mod tests {
                     warm_all: true,
                     ..Capabilities::default()
                 }),
-                counts: Some(Counts {
-                    translated: 15_175,
-                    shaders: 15_175,
-                    warmed: 1_280,
-                    used: 2_000,
-                    warm_missing: 720,
-                    approx: false,
-                }),
+                health,
                 cache_error: None,
                 cache_revision: 0,
                 checking_cache: false,
@@ -3556,14 +4059,7 @@ mod tests {
                     warm_all: true,
                     ..Capabilities::default()
                 }),
-                counts: Some(Counts {
-                    translated: 15_175,
-                    shaders: 15_175,
-                    warmed: 1_280,
-                    used: 2_000,
-                    warm_missing: 720,
-                    approx: false,
-                }),
+                health,
                 cache_error: None,
                 cache_revision: 0,
                 checking_cache: false,
@@ -3589,14 +4085,7 @@ mod tests {
                     warm_all: true,
                     ..Capabilities::default()
                 }),
-                counts: Some(Counts {
-                    translated: 15_175,
-                    shaders: 15_175,
-                    warmed: 1_280,
-                    used: 2_000,
-                    warm_missing: 720,
-                    approx: false,
-                }),
+                health,
                 cache_error: None,
                 cache_revision: 0,
                 checking_cache: false,

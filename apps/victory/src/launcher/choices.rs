@@ -12,6 +12,10 @@ pub(super) type Switches = &'static [(&'static str, &'static str, &'static str)]
 pub(super) const AMBIENT_FILTER: &str = "VICTORY_AMBIENT_FILTER";
 pub(super) const DSP_PHONE_FIX: &str = "VICTORY_DSP_PHONE_FIX";
 pub(super) const SKIP_BINK: &str = "VICTORY_SKIP_BINK";
+pub(super) const FILL_GPU_STAGE_VERIFY: &str = "VICTORY_FILL_GPU_STAGE_VERIFY";
+pub(super) const LIGHT_LOG: &str = "warn,victory_gpu::live_diag=info";
+pub(super) const DSTORAGE_LOG_PATH: &str = r"%LOCALAPPDATA%\VIctory\push\runs\dstorage-{STAMP}.log";
+const FILL_VERIFY_MIGRATED: &str = "FILL_VERIFY_MIGRATED";
 
 // Also apply these settings when a saved profile predates the xmem fixes.
 const XMEM_DEFAULTS: &[(&str, &str)] = &[
@@ -51,7 +55,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_MAP_THREADS", r"1"),
     ("VICTORY_CARD_AWAKE", r"1"),
     ("VICTORY_SHOW_AFTER", r"1"),
-    ("VICTORY_D3D12_DRED", r"light"),
+    ("VICTORY_D3D12_DRED", "0"),
     ("VICTORY_PORT_DESCRIPTORS", r"1"),
     ("VICTORY_PORT_CONSTANTS", r"1"),
     ("VICTORY_PORT_PRIVATE", r"1"),
@@ -75,21 +79,13 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_CPU_SETS", r"1"),
     ("VICTORY_FG_SENT_AHEAD", r"1"),
     ("VICTORY_CARD_STEPS_GATE", r"0"),
-    (
-        "VICTORY_DSTORAGE_LOG",
-        r"%LOCALAPPDATA%\VIctory\push\runs\dstorage-{STAMP}.log",
-    ),
     ("VICTORY_FILL_GPU_STAGE", r"0"),
-    ("VICTORY_FILL_GPU_STAGE_VERIFY", r"1"),
+    (FILL_GPU_STAGE_VERIFY, "0"),
     ("VICTORY_FILL_NARROW", r"0"),
     ("VICTORY_FILL_NARROW_VERIFY", r"0"),
-    ("VICTORY_LIVE", r"1"),
-    (
-        "VICTORY_LOG",
-        r"warn,victory_gpu=info,victory_hle::modules::fidelityfx=info",
-    ),
+    ("VICTORY_LIVE", "0"),
+    ("VICTORY_LOG", LIGHT_LOG),
     ("VICTORY_MARK_KEY", r"F9"),
-    ("VICTORY_SPIKE_EXPLAIN", r"50"),
     ("VICTORY_SECTION_MB", r"16"),
     ("VICTORY_BINK_MONOTONIC_QPC", r"1"),
     ("VICTORY_SUBMIT_SPLIT", r"1"),
@@ -115,6 +111,8 @@ pub(super) const CPU_SETS: Switches = &[("VICTORY_CPU_SETS", "1", "0")];
 pub(super) const NO_ECOQOS: Switches = &[("VICTORY_NO_ECOQOS", "1", "0")];
 pub(super) const TITLE_PRIORITIES: Switches = &[("VICTORY_TITLE_PRIORITIES", "normal", "")];
 pub(super) const FG_SENT_AHEAD: Switches = &[("VICTORY_FG_SENT_AHEAD", "1", "0")];
+pub(super) const CARD_AWAKE: Switches = &[("VICTORY_CARD_AWAKE", "1", "0")];
+pub(super) const TEXTURE_NO_WAIT: Switches = &[("VICTORY_TEXTURE_NO_WAIT", "1", "0")];
 pub(super) const SUBMIT_SPLIT: Switches = &[("VICTORY_SUBMIT_SPLIT", "1", "0")];
 pub(super) const THIN: Switches = &[("VICTORY_THIN", "1", "0"), ("VICTORY_JOIN_PARTS", "8", "")];
 pub(super) const SUBMISSIONS: Switches = &[
@@ -123,7 +121,6 @@ pub(super) const SUBMISSIONS: Switches = &[
     ("VICTORY_INDIRECT_WINDOW", "1", "0"),
     ("VICTORY_INDIRECT_BATCH", "2", "0"),
     ("VICTORY_DESC_SYNC_AT_SUBMIT", "1", "0"),
-    ("VICTORY_CARD_AWAKE", "1", "0"),
 ];
 pub(super) const COPIES: Switches = &[
     ("VICTORY_JOIN_COPIES", "1", "0"),
@@ -136,7 +133,6 @@ pub(super) const COPIES: Switches = &[
     ("VICTORY_CARD_BUFFERS_MIN_KB", "64", ""),
 ];
 pub(super) const TEXTURES: Switches = &[
-    ("VICTORY_TEXTURE_NO_WAIT", "1", "0"),
     ("VICTORY_FAST_PAGE_QUERY", "1", "0"),
     ("VICTORY_TEX_NOTICE_GPU_SOURCE", "1", "0"),
     ("VICTORY_TEX_NOTICE_STREAM_COMPLETE", "1", "0"),
@@ -150,10 +146,8 @@ pub(super) const DESCRIPTORS: Switches = &[
 pub(super) const MEMORY: Switches = &[
     ("VICTORY_VRAM_BUDGET_GUARD", "1", "0"),
     ("VICTORY_SECTION_MB", "16", ""),
-    ("VICTORY_TEXTURE_ROOM_PERCENT", "94", ""),
 ];
 pub(super) const PIPELINES: Switches = &[
-    ("VICTORY_PIPELINE_WAIT_MS", "30", ""),
     ("VICTORY_PIPELINE_BOOK", "1", "0"),
     ("VICTORY_WARM_LIBRARY", "1", "0"),
 ];
@@ -163,16 +157,20 @@ pub(super) const SAFE_GROUPS: &[Switches] = &[
     NO_ECOQOS,
     TITLE_PRIORITIES,
     FG_SENT_AHEAD,
+    CARD_AWAKE,
     SUBMIT_SPLIT,
     THIN,
     SUBMISSIONS,
     COPIES,
     TEXTURES,
+    TEXTURE_NO_WAIT,
     DESCRIPTORS,
 ];
 pub(super) const SAFE_EXTRA: Switches = &[
     ("VICTORY_FILL_GPU_STAGE", "1", "0"),
+    (FILL_GPU_STAGE_VERIFY, "1", "0"),
     ("VICTORY_FILL_NARROW", "1", "0"),
+    ("VICTORY_FILL_NARROW_VERIFY", "1", "0"),
     ("VICTORY_CARD_STEPS_GATE", "1", "0"),
 ];
 
@@ -296,6 +294,30 @@ impl Choices {
                 });
             }
         }
+        // Older launcher profiles inherited verification=1 from the play preset.
+        // It enables the staging comparison even with GPU fill staging off. Migrate
+        // it once, then allow players to save an intentional debug opt-in.
+        if options.get(FILL_VERIFY_MIGRATED).is_none_or(|v| v != "1") {
+            if let Some(value) = options.get_mut(FILL_GPU_STAGE_VERIFY)
+                && value == "1"
+            {
+                *value = "0".into();
+            }
+            c.extra = c
+                .extra
+                .split(';')
+                .map(|entry| match entry.split_once('=') {
+                    Some((key, value))
+                        if key.trim().eq_ignore_ascii_case(FILL_GPU_STAGE_VERIFY)
+                            && value.trim() == "1" =>
+                    {
+                        "VICTORY_FILL_GPU_STAGE_VERIFY=0"
+                    }
+                    _ => entry,
+                })
+                .collect::<Vec<_>>()
+                .join(";");
+        }
         c.env = XMEM_DEFAULTS
             .iter()
             .map(|&(key, value)| (key.to_owned(), value.to_owned()))
@@ -318,6 +340,7 @@ impl Choices {
             self.extra
         );
         use std::fmt::Write;
+        let _ = writeln!(text, "{FILL_VERIFY_MIGRATED}=1");
         let _ = writeln!(text, "SELECTED_BUILD={}", self.selected_build);
         for (i, build) in self.builds.iter().enumerate() {
             let _ = writeln!(text, "BUILD_EXE_{i:08}={}", build.exe);
@@ -370,6 +393,39 @@ impl Choices {
 
     pub(super) fn get(&self, key: &str) -> &str {
         self.env.get(key).map_or("", String::as_str)
+    }
+
+    pub(super) fn recommended(key: &str) -> &str {
+        DEFAULTS
+            .iter()
+            .chain(XMEM_DEFAULTS)
+            .find_map(|&(name, value)| (name == key).then_some(value))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn configured(&self) -> Self {
+        let mut choices = self.clone();
+        choices.env = self.environment();
+        choices
+    }
+
+    pub(super) fn clear_overrides(&mut self, keys: &[&str]) -> bool {
+        let original = &self.extra;
+        let updated = original
+            .split(';')
+            .filter(|entry| {
+                !entry.split_once('=').is_some_and(|(key, _)| {
+                    keys.iter()
+                        .any(|candidate| key.trim().eq_ignore_ascii_case(candidate))
+                })
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        if updated == *original {
+            return false;
+        }
+        self.extra = updated;
+        true
     }
 
     pub(super) fn set(&mut self, key: &str, value: &str) {
@@ -529,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_match_slaktarn_port_ini_with_xmem_fixes() {
+    fn defaults_follow_slaktarn_port_ini_with_xmem_fixes_and_light_diagnostics() {
         let fixture = include_str!("../../tests/fixtures/Slaktarn-Port.ini.txt");
         // Parse the original independently of the launcher's profile importer.
         let mut expected: Env = fixture
@@ -545,12 +601,38 @@ mod tests {
             ("VICTORY_AMBIENT_FILTER".into(), "2".into()),
             ("VICTORY_DSP_PHONE_FIX".into(), "1".into()),
             ("VICTORY_SKIP_BINK".into(), "0".into()),
+            (FILL_GPU_STAGE_VERIFY.into(), "0".into()),
+        ]);
+        assert_eq!(Choices::from_ini(fixture).unwrap().environment(), expected);
+
+        expected.remove("VICTORY_SPIKE_EXPLAIN");
+        expected.remove("VICTORY_DSTORAGE_LOG");
+        expected.extend([
+            ("VICTORY_D3D12_DRED".into(), "0".into()),
+            ("VICTORY_LIVE".into(), "0".into()),
+            ("VICTORY_LOG".into(), LIGHT_LOG.into()),
         ]);
         let defaults = Choices::default();
         assert_eq!(defaults.environment(), expected);
-        assert_eq!(Choices::from_ini(fixture).unwrap().environment(), expected);
         assert!(defaults.prepare);
         assert!(!defaults.keep_old);
+    }
+
+    #[test]
+    fn fill_gpu_stage_verification_is_migrated_once() -> Result<()> {
+        let legacy = "VICTORY_FILL_GPU_STAGE_VERIFY=1\nMORE=victory_fill_gpu_stage_verify=1; VICTORY_OUTPUT=1280x720\n";
+        let mut choices = Choices::from_ini(legacy)?;
+        assert_eq!(choices.get(FILL_GPU_STAGE_VERIFY), "0");
+        assert_eq!(choices.environment()[FILL_GPU_STAGE_VERIFY], "0");
+        assert_eq!(choices.environment()["VICTORY_OUTPUT"], "1280x720");
+        assert!(choices.clear_overrides(&[FILL_GPU_STAGE_VERIFY]));
+        choices.set(FILL_GPU_STAGE_VERIFY, "1");
+        let saved = choices.saved();
+        assert_eq!(
+            Choices::from_ini(&saved)?.environment()[FILL_GPU_STAGE_VERIFY],
+            "1"
+        );
+        Ok(())
     }
 
     #[test]

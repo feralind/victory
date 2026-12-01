@@ -19,7 +19,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
-use cache::{Cache, build_id};
+use cache::{Cache, CacheHealth, CheckedCache, build_id};
 use choices::{Choices, Env, expand, game_path, same_path};
 use status::Counts;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND};
@@ -170,6 +170,8 @@ struct Capabilities {
     shaders: bool,
     warm_used: bool,
     warm_all: bool,
+    warm_check_console: bool,
+    warm_check_exe: bool,
     shader_progress: bool,
     warm_progress: bool,
     status: bool,
@@ -352,6 +354,7 @@ struct Launch {
     exe: PathBuf,
     cwd: PathBuf,
     game: PathBuf,
+    console: String,
     env: Env,
     logs: PathBuf,
     stamp: String,
@@ -379,6 +382,7 @@ impl Launch {
             exe,
             cwd,
             game,
+            console: c.console.clone(),
             env,
             logs,
             stamp,
@@ -429,13 +433,42 @@ impl Launch {
             shaders,
             warm_used: warm.as_ref().is_some_and(|help| help.contains("--used")),
             warm_all: warm.is_some(),
+            warm_check_console: warm.as_ref().is_some_and(|help| help.contains("--console")),
+            warm_check_exe: warm.as_ref().is_some_and(|help| help.contains("[EXE]")),
             shader_progress: shaders && help(&["shaders", "--progress"]).is_some(),
             warm_progress: warm.is_some() && help(&["warm", "--progress"]).is_some(),
             status: help(&["launcher-status"]).is_some(),
         }
     }
 
-    fn counts(&self, capabilities: Capabilities, cancellable: bool) -> Result<Counts> {
+    fn cache_health(&self, capabilities: Capabilities, cancellable: bool) -> Result<CacheHealth> {
+        if capabilities.warm_all {
+            let mut command = self.runtime_command(&self.exe);
+            command.args(["warm", "--check"]).env("VICTORY_LOG", "warn");
+            if capabilities.warm_check_console {
+                command.args(["--console", &self.console]);
+            }
+            if capabilities.warm_check_exe {
+                command.arg(&self.game);
+            }
+            let result = cache_output(&mut command, cancellable)?;
+            if result.status.success()
+                && let Some(counts) = String::from_utf8_lossy(&result.stdout)
+                    .lines()
+                    .find_map(CheckedCache::parse)
+            {
+                return Ok(CacheHealth::Checked(counts));
+            }
+            anyhow::ensure!(
+                !cancellable || !CANCELLED.load(Ordering::Acquire),
+                "cache check cancelled"
+            );
+        }
+        self.approximate_counts(capabilities, cancellable)
+            .map(CacheHealth::Approximate)
+    }
+
+    fn approximate_counts(&self, capabilities: Capabilities, cancellable: bool) -> Result<Counts> {
         let approx = !capabilities.status;
         let own = std::env::current_exe()?;
         let mut cmd = self.runtime_command(if approx { &own } else { &self.exe });
@@ -445,9 +478,7 @@ impl Launch {
                     .parent()
                     .context("the game directory was not found")?,
             )
-            .arg(&self.cache)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .arg(&self.cache);
         if approx {
             cmd.arg("--approx");
             // The Old build predates the Port's opt-in translator switch.
@@ -455,9 +486,7 @@ impl Launch {
                 cmd.env_remove("VICTORY_PARTICLE_KNEE");
             }
         }
-        let mut child = cmd.spawn().context("starting the cache status check")?;
-        let _guard = attach_job(&mut child, cancellable)?;
-        let result = child.wait_with_output()?;
+        let result = cache_output(&mut cmd, cancellable)?;
         anyhow::ensure!(
             result.status.success(),
             "Cache status check failed: {}",
@@ -468,6 +497,16 @@ impl Launch {
             .find_map(Counts::parse)
             .context("the build did not report its cache status")
     }
+}
+
+fn cache_output(command: &mut Command, cancellable: bool) -> Result<std::process::Output> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("starting the cache status check")?;
+    let _guard = attach_job(&mut child, cancellable)?;
+    Ok(child.wait_with_output()?)
 }
 
 fn job_env(c: &Choices, game_dir: &Path, cache: &Path, stamp: &str) -> Env {
@@ -520,16 +559,16 @@ fn start(window: HWND, requested: Vec<Job>, c: Choices) {
                         detail: "Reading the shader and pipeline inventories...".into(),
                     }),
                 );
-                let result = launch.counts(capabilities, true);
+                let result = launch.cache_health(capabilities, true);
                 if CANCELLED.load(Ordering::Acquire) {
                     return Ok(CANCELLED_CODE);
                 }
                 let counts = result?;
                 let mut jobs = Vec::new();
-                if capabilities.shaders && counts.translated < counts.shaders {
+                if capabilities.shaders && counts.needs_translate() {
                     jobs.push(Job::Shaders);
                 }
-                if capabilities.warm_used && counts.warm_missing > 0 {
+                if capabilities.warm_used && counts.used().missing > 0 {
                     jobs.push(Job::Warm);
                 }
                 jobs.push(Job::Play);
