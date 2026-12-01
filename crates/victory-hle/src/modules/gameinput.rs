@@ -17,6 +17,8 @@ mod hold;
 mod kbm;
 #[cfg(any(windows, test))]
 mod menu;
+#[cfg(any(windows, test))]
+pub(crate) mod ds4;
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -1434,8 +1436,11 @@ mod host {
 
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
+            // No XInput pad in the first slot: a DualShock 4 read from HID takes it (`super::ds4`), so a
+            // Sony pad plays without Steam; with Steam's XInput pad there, the DualShock is not read twice.
+            let ds4 = || (slot == 0).then(super::ds4::state).flatten().map(|pad| convert(&pad));
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
-                return None;
+                return ds4();
             }
             let mut state = XINPUT_STATE::default();
             // SAFETY: room for the state.
@@ -1454,7 +1459,7 @@ mod host {
                     return Some(pad);
                 }
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
-                return None;
+                return ds4();
             }
             self.empty_until[slot] = None;
             let mut pad = convert(&state.Gamepad);
