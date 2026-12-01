@@ -4805,6 +4805,8 @@ fn make_twinned(
     let host = host()?;
     let device = &host.device;
     match view {
+        // A null view (VICTORY_NULL_CBV): no window at address 0; the caller makes a null view and clears the twin.
+        &View::Constant(0, _) => None,
         &View::Constant(address, size) => {
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);

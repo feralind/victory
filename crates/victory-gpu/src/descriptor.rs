@@ -1595,10 +1595,30 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 
 /// Device method.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
-    if let Some([lo, hi, size, _]) = words(desc) {
+    record_cbv(handle, words(desc), null_cbv_clears());
+}
+
+fn record_cbv(handle: u64, desc: Option<[u32; 4]>, null_clears: bool) {
+    if let Some([lo, hi, size, _]) = desc {
         let address = u64::from(lo) | u64::from(hi) << 32;
         record(handle, View::Constant(address, size));
+    } else if null_clears {
+        // A null description empties the slot, as create_srv/create_uav record theirs; left alone it kept
+        // the previous constant buffer (Marvisak 78ed12e, LibsMQG/hle-d3d12-amd e9abefb).
+        record(handle, View::Constant(0, 0));
     }
+}
+
+/// Whether a null constant-buffer description empties its slot (`VICTORY_NULL_CBV=1`; off by default).
+pub(crate) fn null_cbv_clears() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_NULL_CBV").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("null constant buffer views empty their slot (VICTORY_NULL_CBV)");
+        }
+        on
+    })
 }
 
 /// Device method.
@@ -2043,6 +2063,21 @@ mod tests {
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
         // SAFETY: this allocation belongs to the test.
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn null_constant_view_empties_the_slot_only_when_asked() {
+        let heap = vec![0u64; 2 * 4]; // two 32-byte slots
+        let (kept, cleared) = (heap.as_ptr() as u64, heap.as_ptr() as u64 + 32);
+        for at in [kept, cleared] {
+            record_cbv(at, Some([0x2000, 1, 256, 0]), false);
+        }
+        record_cbv(kept, None, false);
+        assert_eq!(view(kept), Some(View::Constant(0x1_0000_2000, 256)), "switch off: unchanged");
+        record_cbv(cleared, None, true);
+        assert_eq!(view(cleared), Some(View::Constant(0, 0)), "switch on: a null view");
+        record_cbv(cleared, Some([0x3000, 1, 512, 0]), true);
+        assert_eq!(view(cleared), Some(View::Constant(0x1_0000_3000, 512)), "a valid view again");
     }
 
     #[test]

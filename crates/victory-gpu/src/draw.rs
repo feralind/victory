@@ -4560,6 +4560,8 @@ impl State {
                 }
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
+                    // A null constant view (VICTORY_NULL_CBV): no window at address 0, no 0-byte scratch view.
+                    Some(View::Constant(0, _)) => host.make_null(index),
                     Some(View::Constant(address, size)) => {
                         // Renderer port 5: title memory in place is the
                         // card's to read where it is; nothing is copied.
