@@ -643,3 +643,5 @@ mod tests {
         assert!(s >= stale + 2 && r > refreshed && c > changed, "{s} {r} {c}");
     }
 }
+
+pub mod probe;

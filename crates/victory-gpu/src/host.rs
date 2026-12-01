@@ -985,7 +985,16 @@ pub(crate) fn made_host() -> Option<&'static Host> {
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
-    HOST.get_or_init(|| match create() {
+    get_host(true)
+}
+
+/// Match the runtime's adapter and shader settings without starting a recording.
+pub(crate) fn host_for_cache_check() -> Option<&'static Host> {
+    get_host(false)
+}
+
+fn get_host(record: bool) -> Option<&'static Host> {
+    HOST.get_or_init(|| match create(record) {
         Ok(host) => Some(host),
         Err(e) => {
             tracing::warn!(error = %e, "no host D3D12 device; command lists will not run");
@@ -995,7 +1004,7 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
-fn create() -> windows::core::Result<Host> {
+fn create(_record: bool) -> windows::core::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
@@ -1060,7 +1069,9 @@ fn create() -> windows::core::Result<Host> {
         let device = device.ok_or_else(windows::core::Error::empty)?;
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
-        crate::replay::record::from_env(&device);
+        if _record {
+            crate::replay::record::from_env(&device);
+        }
         // `VICTORY_D3D12_BACKGROUND=0`: the runtime's background work (the
         // driver compiling shaders again on the "D3D Background Thread"s,
         // for minutes after pipelines were made or loaded) is switched off.

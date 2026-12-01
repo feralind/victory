@@ -13,11 +13,18 @@ pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::from_parts(converter.id(), converter.version(), &[input])
+    }
+
+    /// Identifies an input supplied in consecutive slices, without copying it.
+    pub fn from_parts(id: &str, version: u32, parts: &[&[u8]]) -> Self {
         let mut h = blake3::Hasher::new();
-        h.update(converter.id().as_bytes());
+        h.update(id.as_bytes());
         h.update(&[0]);
-        h.update(&converter.version().to_le_bytes());
-        h.update(input);
+        h.update(&version.to_le_bytes());
+        for part in parts {
+            h.update(part);
+        }
         CacheKey(h.finalize())
     }
 
@@ -42,8 +49,13 @@ impl Cache {
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
-        let hex = key.to_hex();
-        self.root.join(&hex[..2]).join(&hex[2..])
+        Self::entry_path(&self.root, key)
+    }
+
+    /// Resolves an entry's path without opening or creating the store.
+    pub fn entry_path(root: &Path, key: &CacheKey) -> PathBuf {
+        let hex = key.0.to_hex();
+        root.join(&hex[..2]).join(&hex[2..])
     }
 
     /// Returns the cached output for `input`, converting it first if needed.

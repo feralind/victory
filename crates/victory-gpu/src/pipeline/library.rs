@@ -447,6 +447,13 @@ const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
 
+pub(super) fn has_saved_library(dir: &std::path::Path) -> bool {
+    let dir = host_folder(dir);
+    [NEXT_FILE, LIBRARY_FILE].iter().any(|name| {
+        std::fs::metadata(dir.join(name)).is_ok_and(|m| m.is_file() && m.len() > 0)
+    })
+}
+
 fn library() -> Option<&'static Library> {
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
     LIBRARY

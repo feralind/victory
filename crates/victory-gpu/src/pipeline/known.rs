@@ -246,6 +246,41 @@ pub fn keys(dir: &Path) -> Vec<String> {
     all
 }
 
+/// Visits every complete shader container in the book, in file order.
+pub fn visit_shaders(dir: &Path, mut visit: impl FnMut(&[u8])) -> std::io::Result<()> {
+    let mut file = match std::fs::File::open(dir.join(SHADERS)) {
+        Ok(file) => std::io::BufReader::new(file),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut bytes = Vec::new();
+    let mut result = Ok(());
+    walk_shaders(dir, |_, _, at, len| {
+        if result.is_ok() {
+            bytes.resize(len as usize, 0);
+            result = file.seek(SeekFrom::Start(at)).and_then(|_| file.read_exact(&mut bytes));
+            if result.is_ok() {
+                visit(&bytes);
+            }
+        }
+    });
+    result
+}
+
+pub use crate::shader_cache::probe as shader_cache_probe;
+
+/// Opens the same host as warm, without starting a recorder or opening a
+/// writable cache. No shaders or pipelines are made.
+pub fn cache_probe() -> Option<String> {
+    crate::host::host_for_cache_check()?;
+    Some(fingerprint())
+}
+
+/// Whether a checkpoint made by a durable warm is available.
+pub fn has_host_library(dir: &Path) -> bool {
+    super::library::has_saved_library(dir)
+}
+
 /// What a driver's cached pipelines depend on besides the title's: the
 /// translator with its settings, and the driver.
 pub fn fingerprint() -> String {

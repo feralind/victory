@@ -34,6 +34,164 @@ fn folder() -> Result<PathBuf> {
     Ok(shaders.with_file_name("pipelines"))
 }
 
+#[derive(Default)]
+struct CacheStatus {
+    shaders_fresh: bool,
+    shaders_any: bool,
+    shaders_count: usize,
+    used_total: usize,
+    used_missing: usize,
+    known_total: usize,
+    known_missing: usize,
+}
+
+impl CacheStatus {
+    fn count_pipelines(
+        &mut self,
+        keys: &[String],
+        early: &str,
+        history: &str,
+        fingerprint: Option<&str>,
+        has_library: bool,
+    ) {
+        let early: HashSet<_> = early.lines().collect();
+        let durable = fingerprint.map(|fp| format!("library-{fp}"));
+        let present: HashSet<_> = history.lines().filter_map(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            let (scope, outcome, key) = (fields.next()?, fields.next()?, fields.next()?);
+            let driver = fingerprint == Some(scope);
+            let library = durable.as_deref() == Some(scope);
+            // Only explicit outcomes have an unambiguous meaning. Refusals
+            // count as handled, even when no compiled checkpoint exists.
+            match (outcome, fields.next()) {
+                ("made", None) if driver || library && has_library => Some(key),
+                ("refused", None) if driver || library => Some(key),
+                _ => None,
+            }
+        }).collect();
+        for key in keys.iter().map(String::as_str).filter(|key| !key.is_empty()).collect::<HashSet<_>>() {
+            let missing = !present.contains(key);
+            self.known_total += 1;
+            self.known_missing += usize::from(missing);
+            if early.contains(key) {
+                self.used_total += 1;
+                self.used_missing += usize::from(missing);
+            }
+        }
+    }
+
+    fn line(&self, fingerprint: Option<&str>) -> String {
+        format!(
+            "CACHE_STATUS shaders_fresh={} shaders_any={} shaders_count={} used_total={} used_missing={} known_total={} known_missing={} fp={}",
+            u8::from(self.shaders_fresh),
+            u8::from(self.shaders_any),
+            self.shaders_count,
+            self.used_total,
+            self.used_missing,
+            self.known_total,
+            self.known_missing,
+            fingerprint.unwrap_or("none")
+        )
+    }
+}
+
+pub fn check(exe: Option<PathBuf>, console: Option<crate::Console>) -> Result<()> {
+    let cfg = victory_core::Config::load()?;
+    let shaders = cfg.cache_dir.join("shaders");
+    let pipelines = cfg.cache_dir.join("pipelines");
+    victory_core::ensure_outside_repo(&shaders)?;
+    victory_core::ensure_outside_repo(&pipelines)?;
+    let exe = exe.or_else(|| cfg.game_dir.map(|dir| dir.join("game_scarlett_master.exe")));
+    victory_hle::console::set(match console.unwrap_or(crate::Console::SeriesX) {
+        crate::Console::SeriesX => victory_hle::console::Console::SeriesX,
+        crate::Console::SeriesS => victory_hle::console::Console::SeriesS,
+    });
+
+    let mut status = CacheStatus {
+        shaders_any: known::shader_cache_probe::has_entries(&shaders),
+        ..Default::default()
+    };
+    let keys = known::keys(&pipelines);
+    let read_list = |name| {
+        let path = pipelines.join(name);
+        match std::fs::read_to_string(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            result => result.with_context(|| format!("reading {}", path.display())),
+        }
+    };
+    let early = read_list("early-pipelines.txt")?;
+    let history = read_list("warm-done.txt")?;
+    // The exact keys include host capabilities and the driver version. A
+    // cold cache has no records to match and needs no D3D12 device.
+    let fingerprint = (status.shaders_any || !history.is_empty())
+        .then(known::cache_probe)
+        .flatten();
+    if fingerprint.is_some() && status.shaders_any {
+        let (count, fresh) = check_shaders(exe.as_deref(), &shaders, &pipelines)?;
+        status.shaders_count = count;
+        status.shaders_fresh = fresh;
+    }
+    let fingerprint = fingerprint.as_deref();
+    status.count_pipelines(
+        &keys,
+        &early,
+        &history,
+        fingerprint,
+        known::has_host_library(&pipelines),
+    );
+    println!("{}", status.line(fingerprint));
+    Ok(())
+}
+
+/// Check the title's shader sources understood by the offline scanner and
+/// any extra containers the runtime recorded. A cache directory by itself
+/// cannot establish coverage: it can contain other titles or settings.
+fn check_shaders(
+    exe: Option<&Path>,
+    dir: &Path,
+    pipelines: &Path,
+) -> Result<(usize, bool)> {
+    let seen = Mutex::new(HashSet::new());
+    let found = AtomicUsize::new(0);
+    let all_current = AtomicBool::new(true);
+    let check = |bytes: &[u8]| {
+        if lock(&seen).insert(blake3::hash(bytes)) {
+            let hit = known::shader_cache_probe::find(dir, bytes);
+            found.fetch_add(usize::from(hit.is_some()), Ordering::Relaxed);
+            if hit != Some(true) {
+                all_current.store(false, Ordering::Relaxed);
+            }
+        }
+    };
+
+    if let Some(exe) = exe {
+        let archive = exe.with_file_name("shaders.rpf");
+        for path in std::iter::once(exe).chain(archive.is_file().then_some(archive.as_path())) {
+            let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+            let sources = crate::shader::sources(&bytes);
+            let threads = std::thread::available_parallelism().map_or(1, usize::from);
+            std::thread::scope(|scope| {
+                for batch in sources.chunks(sources.len().div_ceil(threads).max(1)) {
+                    let check = &check;
+                    let all_current = &all_current;
+                    scope.spawn(move || {
+                        for source in batch {
+                            if let Some(bytes) = source.bytes() {
+                                check(&bytes);
+                            } else {
+                                all_current.store(false, Ordering::Relaxed);
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    }
+    let title_covered = !lock(&seen).is_empty();
+    known::visit_shaders(pipelines, check)?;
+    Ok((found.into_inner(), title_covered && all_current.into_inner()))
+}
+
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
@@ -367,6 +525,24 @@ mod tests {
             .stdout(stdout)
             .stderr(Stdio::null())
             .spawn()?)
+    }
+
+    #[test]
+    fn cache_status_counts_current_outcomes_and_formats_one_line() {
+        let keys = ["made", "library", "refused", "old", "unused", "legacy", "made"]
+            .map(str::to_owned);
+        let early = "made\r\nlibrary\nrefused\nold\nunknown\nmade\n";
+        let history = "fp made made\nlibrary-fp made library\nlibrary-fp refused refused\nother made old\nfp legacy\n";
+        let mut status = CacheStatus { shaders_any: true, shaders_count: 4, ..Default::default() };
+        status.count_pipelines(&keys, early, history, Some("fp"), true);
+        assert_eq!(
+            status.line(Some("fp")),
+            "CACHE_STATUS shaders_fresh=0 shaders_any=1 shaders_count=4 used_total=4 used_missing=1 known_total=6 known_missing=3 fp=fp",
+        );
+
+        let mut status = CacheStatus::default();
+        status.count_pipelines(&keys, early, history, Some("fp"), false);
+        assert_eq!((status.used_missing, status.known_missing), (2, 4));
     }
 
     #[test]

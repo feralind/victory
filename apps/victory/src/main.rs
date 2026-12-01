@@ -127,6 +127,15 @@ enum Command {
     /// VICTORY_WARM_LIBRARY=1 also checkpoints the host pipeline library.
     #[cfg(windows)]
     Warm {
+        /// Path to the title executable for the shader coverage check.
+        #[arg(requires = "check")]
+        exe: Option<PathBuf>,
+        /// The title's console model.
+        #[arg(long, value_enum, requires = "check")]
+        console: Option<Console>,
+        /// Report shader and pipeline cache status without warming either cache.
+        #[arg(long, conflicts_with_all = ["jobs", "limit", "again", "these"])]
+        check: bool,
         /// Processes at once (default: two thirds of the logical cores).
         #[arg(long)]
         jobs: Option<usize>,
@@ -232,7 +241,9 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs, list } => translate::precompile(paths, jobs, list),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { exe, console, check: true, .. } => warm::check(exe, console),
+        #[cfg(windows)]
+        Command::Warm { jobs, limit, again, used, these, .. } => warm::run(jobs, limit, again, used, these),
         Command::Run {
             exe,
             unimplemented,

@@ -20,9 +20,10 @@ fn main() {
     let crates = here.join("..");
     let root = crates.join("..");
     // The translator, what it is built from, and the form entries are kept in.
+    let shader_cache = here.join("src/shader_cache.rs");
     let mut all = vec![
         crates.join("victory-shader/Cargo.toml"),
-        here.join("src/shader_cache.rs"),
+        shader_cache.clone(),
         root.join("Cargo.lock"),
         root.join("rust-toolchain.toml"),
     ];
@@ -36,9 +37,17 @@ fn main() {
         // Names and line endings as they are in every checkout.
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let bytes: Vec<u8> = std::fs::read(path).unwrap_or_default().into_iter().filter(|&b| b != 13).collect();
+        // Including the read-only observer would mark every existing
+        // translation stale even when the translator and encoding were
+        // unchanged. The declaration is appended to the hashed source.
+        let bytes = if path == &shader_cache {
+            bytes.strip_suffix(b"\npub mod probe;\n").unwrap_or(&bytes)
+        } else {
+            &bytes
+        };
         hash.update(name.as_bytes());
         hash.update(&(bytes.len() as u64).to_le_bytes());
-        hash.update(&bytes);
+        hash.update(bytes);
     }
     println!("cargo:rerun-if-changed=build.rs");
     let source = hash.finalize().to_hex();
