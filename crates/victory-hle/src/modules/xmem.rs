@@ -613,6 +613,24 @@ impl Physical {
                 section: s.section.clone(),
             })
     }
+
+    /// A real view of the same physical page, or the absence of any view
+    /// to unmap. Private copies still go through the normal mapping path.
+    fn page_unchanged(&self, at: usize, wanted: Option<&Slice>) -> bool {
+        let have = self.views.range(..at + PAGE).next_back()
+            .filter(|(base, (size, _))| at < **base + *size);
+        match (have, wanted) {
+            (None, None) => true,
+            (Some((&base, (size, slice))), Some(wanted)) => {
+                base <= at
+                    && at + PAGE <= base + size
+                    && base.is_multiple_of(PAGE)
+                    && !self.private.contains(&base)
+                    && wanted.follows(slice, (at - base) / PAGE)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The title's pages by number.
@@ -1598,6 +1616,23 @@ pub extern "system" fn XMemMapPhysicalPages(
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
+    if rz_xmem_batch() && base.is_multiple_of(PAGE) {
+        let unchanged = match &pages {
+            None => n == 0 || !physical.views.range(..base + len).next_back()
+                .is_some_and(|(&at, (size, _))| at + size > base),
+            Some(pages) => {
+                let table = page_table();
+                pages.iter().enumerate().all(|(k, page)| {
+                    table.pages.get(page).is_some_and(|slice| {
+                        physical.page_unchanged(base + k * PAGE, Some(slice))
+                    })
+                })
+            }
+        };
+        if unchanged {
+            return address;
+        }
+    }
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
@@ -1648,14 +1683,23 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     }
     let _title = TitleCall::begin();
     lift_thread();
-    if side_by_side() > 1 && n > 1 {
+    let wide = side_by_side() > 1;
+    let batch = rz_xmem_batch();
+    if (wide || batch) && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
         let wanted: Vec<(usize, usize)> = (0..n)
             // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
             .map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) })
             .collect();
         if wanted.iter().all(|w| w.0 % PAGE == 0) {
-            return scatter(&wanted).into();
+            if wide {
+                return scatter(&wanted).into();
+            }
+            if wanted.iter().all(|&(to, _)| to != 0 && to.checked_add(PAGE).is_some())
+                && (!port_on() || !scatter_needs_arrangement(&wanted))
+            {
+                return scatter_one_worker(&wanted).into();
+            }
         }
     }
     for i in 0..n {
@@ -1675,6 +1719,52 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         }
     }
     1
+}
+
+fn rz_xmem_batch() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_RZ_XMEM_BATCH").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// Keep the per-page arrangement sequence for scatter into the low heap.
+fn scatter_needs_arrangement(wanted: &[(usize, usize)]) -> bool {
+    let low = LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    wanted.iter().any(|&(to, page)| {
+        page != 0 && low.iter().any(|&(base, len)| base <= to && to + PAGE <= base + len)
+    })
+}
+
+/// The one-worker path groups remap guards, with the same ordered unmap
+/// and map calls as the per-page path. Keep duplicates in input order.
+fn scatter_one_worker(wanted: &[(usize, usize)]) -> bool {
+    joiner();
+    let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
+    for group in wanted.chunks(GROUP) {
+        let mut costed = Costed::begin(Some(group.len()));
+        let _busy = Busy::begin();
+        let mut physical = physical();
+        if let Some(costed) = &mut costed {
+            costed.waited = costed.started.elapsed().as_nanos() as u64;
+        }
+        let mut changing = None;
+        for &(to, page) in group {
+            let slice = if page == 0 { None } else { page_table().pages.get(&page).cloned() };
+            if (page == 0 || slice.is_some()) && physical.page_unchanged(to, slice.as_ref()) {
+                continue;
+            }
+            changing.get_or_insert_with(victory_gpu::title_memory_remapping);
+            unmap(&mut physical, to, PAGE);
+            if let Some(slice) = slice {
+                if !map(&mut physical, to, PAGE, slice) {
+                    return false;
+                }
+            } else if page != 0 {
+                tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Maps the physical pages shown at `[from, from + len)` at `to` as well,
@@ -2852,6 +2942,55 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batched_scatter_preserves_order_and_stops_after_invalid_page() {
+        let a = allocate(2);
+        let b = allocate(1);
+        let base = XMemVirtualAlloc(std::ptr::null_mut(), 5 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
+        assert_ne!(base, 0);
+        let at = |i| base + i * PAGE;
+        let addr = |i| at(i) as *mut c_void;
+
+        // A multi-page view, an adjacent section, an alias and a hole.
+        assert_eq!(XMemMapPhysicalPages(addr(0), 2, a.as_ptr()), addr(0));
+        assert!(scatter_one_worker(&[(at(2), b[0]), (at(3), a[1]), (at(4), 0)]));
+        {
+            let physical = physical();
+            let table = page_table();
+            let first = &table.pages[&a[1]];
+            let second = &table.pages[&b[0]];
+            assert!(physical.page_unchanged(at(1), Some(first)));
+            assert!(physical.page_unchanged(at(3), Some(first)));
+            assert!(!physical.page_unchanged(at(3), Some(second)));
+            assert!(physical.page_unchanged(at(4), None));
+            assert!(!physical.page_unchanged(at(1), None));
+
+            let mut partial = Physical::default();
+            partial.views.insert(at(0), (PAGE / 2, first.clone()));
+            partial.views.insert(at(1) + PAGE / 2, (PAGE / 2, second.clone()));
+            assert!(!partial.page_unchanged(at(0), Some(first)));
+            assert!(!partial.page_unchanged(at(1), None));
+        }
+        assert!(scatter_one_worker(&[(at(1), a[1]), (at(3), a[1])]));
+        assert_eq!(physical().views[&at(0)].0, 2 * PAGE);
+        // Two instructions for the same destination, then an invalid
+        // nonzero page. Pages after the failure are untouched.
+        assert!(!scatter_one_worker(&[
+            (at(1), 0), (at(1), b[0]), (at(2), usize::MAX), (at(3), 0),
+        ]));
+        {
+            let physical = physical();
+            let table = page_table();
+            assert!(physical.page_unchanged(at(0), Some(&table.pages[&a[0]])));
+            assert!(physical.page_unchanged(at(1), Some(&table.pages[&b[0]])));
+            assert!(physical.page_unchanged(at(2), None));
+            assert!(physical.page_unchanged(at(3), Some(&table.pages[&a[1]])));
+        }
+        assert_eq!(XMemMapPhysicalPages(addr(0), 5, std::ptr::null()), addr(0));
+        assert_eq!(XMemFreePhysicalPages(a.len(), a.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(b.len(), b.as_ptr()), 1);
+    }
 
     /// Single-page views of pages that follow each other are joined into
     /// one view: the same bytes at the same addresses, writes still land, and
