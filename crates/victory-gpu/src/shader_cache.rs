@@ -236,6 +236,9 @@ struct Translate<'a, F> {
     /// The build of the translator, written into the entry.
     source: &'a str,
     ran: AtomicBool,
+    /// What a miss translated: handed back as made, not read back from the entry just written (the first
+    /// read of a new file is slow where a virus scanner looks: Marvisak bca3ecd, #2055).
+    made: std::sync::Mutex<Option<HostShader>>,
 }
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<'_, F> {
@@ -249,7 +252,9 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
         let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
-        Ok(encode(&shader, self.source))
+        let bytes = encode(&shader, self.source);
+        *self.made.lock().unwrap_or_else(|e| e.into_inner()) = Some(shader);
+        Ok(bytes)
     }
 }
 
@@ -279,13 +284,28 @@ fn cached_by(
         translate,
         source,
         ran: AtomicBool::new(false),
+        made: std::sync::Mutex::new(None),
     };
+    let take_made = || converter.made.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut old: Option<HostShader> = None;
     for _ in 0..3 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
-        if let Some((shader, made_by)) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
+        let path = match cache.get_or_convert(&converter, &input) {
+            Ok(path) => path,
+            // Translated, but the entry could not be written: what was made stands.
+            Err(e) => match take_made() {
+                Some(shader) => {
+                    MISSES.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(error = %format!("{e:#}"), "shader translated, its cache entry not written");
+                    return Ok(shader);
+                }
+                None => return Err(format!("{e:#}")),
+            },
+        };
+        let fresh = take_made();
+        if let Some((shader, made_by)) = fresh
+            .map(|shader| (shader, source.as_bytes().to_vec()))
+            .or_else(|| std::fs::read(&path).ok().and_then(|b| decode(&b)))
+        {
             let ran = converter.ran.load(Ordering::Relaxed);
             if !ran && made_by != source.as_bytes() {
                 STALE.fetch_add(1, Ordering::Relaxed);
@@ -593,6 +613,24 @@ mod tests {
             }
         }
         files
+    }
+
+    /// A miss hands back what it translated: once, also when its entry cannot be written.
+    #[test]
+    fn a_miss_returns_its_translation_once_even_unwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cache");
+        let cache = Cache::open(&root).unwrap();
+        let runs = AtomicU64::new(0);
+        let translate = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader())
+        };
+        // The cache folder is a file now: no entry can be written.
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::write(&root, b"not a folder").unwrap();
+        assert_eq!(cached(&cache, &[3; 32], b"unwritable", translate, false), Ok(shader()));
+        assert_eq!(runs.load(Ordering::Relaxed), 1, "translated once");
     }
 
     #[test]

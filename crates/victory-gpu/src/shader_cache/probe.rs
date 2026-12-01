@@ -12,6 +12,7 @@ pub fn find(dir: &Path, container: &[u8]) -> Option<bool> {
         translate: |_: &[u8]| Err("read-only shader cache probe".to_owned()),
         source: SOURCE,
         ran: Default::default(),
+        made: Default::default(),
     };
     let build = build_for(container);
     let key = CacheKey::from_parts(converter.id(), converter.version(), &[&build, container]);
