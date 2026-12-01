@@ -180,6 +180,20 @@ pub fn particle_knee() -> Option<f32> {
 thread_local! {
     /// A test's choice for [`particle_knee`], for its thread only.
     static TEST_PARTICLE_KNEE: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`scc_exact`], for its thread only.
+    static TEST_SCC_EXACT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `s_min`/`s_max` set SCC to "src0 chosen" and `s_lshlN_add_u32` to the 32-bit overflow, as the
+/// RDNA ISA says (`VICTORY_SCC_EXACT=1`; off by default: SCC is "result non-zero" for both, as before).
+/// From vktory6/VKtory 756afbf. Part of the shader cache key when on.
+pub fn scc_exact() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SCC_EXACT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCC_EXACT").is_some_and(|v| v == "1"))
 }
 
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first

@@ -157,6 +157,10 @@ fn build() -> [u8; 32] {
         if !victory_shader::emit::raw_typed_loads() {
             bytes.extend_from_slice(b"VICTORY_RAW_TYPED_LOADS=0");
         }
+        // Only when on, so the translations cached without it keep their key.
+        if victory_shader::emit::scc_exact() {
+            bytes.extend_from_slice(b"VICTORY_SCC_EXACT=1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

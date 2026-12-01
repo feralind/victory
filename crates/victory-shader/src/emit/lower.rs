@@ -6780,7 +6780,18 @@ impl<'a> Lower<'a> {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let k = self.s.m.i32(u32::from(name.as_bytes()[6] - b'0'));
                 let t = self.s.m.bin(c, Bin::Shl, a, k);
-                (self.s.m.bin(c, Bin::Add, t, b), None)
+                let r = self.s.m.bin(c, Bin::Add, t, b);
+                if !super::scc_exact() {
+                    (r, None)
+                } else {
+                    // SCC: the sum overflows 32 bits, through bits shifted out of src0 or the add's carry.
+                    let n = u32::from(name.as_bytes()[6] - b'0');
+                    let (rest, z) = (self.s.m.i32(32 - n), self.s.m.i32(0));
+                    let out = self.s.m.bin(c, Bin::LShr, a, rest);
+                    let shifted_out = self.s.m.cmp(c, pred::NE, out, z);
+                    let carried = self.s.m.cmp(c, pred::IULT, r, t);
+                    (r, Some(self.s.m.bin(c, Bin::Or, shifted_out, carried)))
+                }
             }
             "s_min_u32" | "s_max_u32" | "s_min_i32" | "s_max_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -6791,7 +6802,8 @@ impl<'a> Lower<'a> {
                     _ => pred::SGT,
                 };
                 let t = self.s.m.cmp(c, p, a, b);
-                (self.s.m.select(c, t, a, b), None)
+                // SCC: src0 is the one chosen (with VICTORY_SCC_EXACT; else "result non-zero" below).
+                (self.s.m.select(c, t, a, b), super::scc_exact().then_some(t))
             }
             "s_abs_i32" => {
                 let a = src32(self, 0)?;

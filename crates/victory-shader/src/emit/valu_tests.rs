@@ -1358,6 +1358,43 @@ fn signed_64_bit_operands_sign_extend_their_literal() {
 }
 
 #[test]
+fn scalar_min_max_and_shift_add_scc_match_rdna2_when_exact() {
+    // <op> s6, s0, s1; s_cselect_b32 s7, s2, s3 (s2 when SCC); v_mov_b32 v0, s7.
+    let with = |op: u8, exact: bool| {
+        let was = super::TEST_SCC_EXACT.replace(Some(exact));
+        let shader = build_valu_cs(&[sop2(op, 6, 0, 1), sop2(0x0A, 7, 2, 3), vop1(0x001, 0, sgpr(7))]);
+        super::TEST_SCC_EXACT.set(was);
+        shader
+    };
+    const SET: u32 = 0xAAAA_5555;
+    const CLEAR: u32 = 0x1111_2222;
+    // (op, a, b, SCC per ISA); every result is non-zero, so the old rule always reads SCC set.
+    let cases: &[(u8, u32, u32, bool)] = &[
+        (0x07, 3, 9, true),                 // s_min_u32: src0 chosen
+        (0x07, 9, 3, false),
+        (0x09, 9, 3, true),                 // s_max_u32
+        (0x09, 3, 9, false),
+        (0x06, (-5i32) as u32, 2, true),    // s_min_i32: signed
+        (0x08, 2, (-5i32) as u32, true),    // s_max_i32
+        (0x2E, 0x8000_0001, 1, true),       // s_lshl1_add_u32: bit shifted out
+        (0x2E, 0x10, 0xFFFF_FFF0, true),    // the add carries
+        (0x2E, 0x10, 0x20, false),
+        (0x31, 0x0800_0000, 0, false),      // s_lshl4_add_u32: 0x8000_0000, no overflow
+        (0x31, 0x1000_0000, 0, true),       // its bit 28 is shifted out (sum 0)
+    ];
+    for &(op, a, b, scc) in cases {
+        run_cases(&with(op, true), &[[a, b, SET, CLEAR]], |backend, _, _, got| {
+            let want = if scc { SET } else { CLEAR };
+            assert_eq!(got, want, "{backend}: op {op:#x}({a:#x}, {b:#x}) SCC should be {scc}");
+        });
+    }
+    // Off: unchanged, SCC is "result non-zero".
+    run_cases(&with(0x07, false), &[[9, 3, SET, CLEAR]], |backend, _, _, got| {
+        assert_eq!(got, SET, "{backend}: s_min_u32 keeps the old SCC when the switch is off");
+    });
+}
+
+#[test]
 fn bfe_signed_and_unsigned_match_rdna2() {
     // v_bfe_i32 v0, v1, v2, v3 (VOP3 opcode 0x149)
     let v_signed = build_valu_cs(&vop3(0x149, 0, vgpr(1), vgpr(2), vgpr(3)));
