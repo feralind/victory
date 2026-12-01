@@ -1235,6 +1235,23 @@ fn rdna4(device: &ID3D12Device) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn relay_copy_runs_require_contiguous_source_and_destination_on_one_shadow() {
+        let a = std::sync::Arc::new(1);
+        let b = std::sync::Arc::new(2);
+        let pieces = [
+            (a.clone(), 0, 16, 0),
+            (a.clone(), 16, 32, 16),
+            (a.clone(), 40, 48, 32),
+            (a.clone(), 48, 56, 48),
+            (b, 56, 64, 56),
+        ];
+        assert_eq!(super::relay_copy_runs(&pieces, false).count(), pieces.len());
+        assert_eq!(
+            super::relay_copy_runs(&pieces, true).collect::<Vec<_>>(),
+            [(&1, 0, 32, 0), (&1, 40, 48, 32), (&1, 48, 56, 48), (&2, 56, 64, 56)],
+        );
+    }
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -2984,6 +3001,22 @@ fn relay_exact() -> bool {
 fn relay_copy() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_COPY").is_some_and(|v| v == "1"))
+}
+
+/// Merge a command's adjacent pieces while retaining the original piece
+/// boundaries for the CPU merge and torn-read checks.
+fn relay_copy_runs<T>(
+    pieces: &[(std::sync::Arc<T>, usize, usize, u64)],
+    coalesce: bool,
+) -> impl Iterator<Item = (&T, usize, usize, u64)> {
+    pieces
+        .chunk_by(move |left, right| {
+            coalesce
+                && std::sync::Arc::ptr_eq(&left.0, &right.0)
+                && left.2 == right.1
+                && left.3.checked_add((left.2 - left.1) as u64) == Some(right.3)
+        })
+        .map(|run| (run[0].0.as_ref(), run[0].1, run[run.len() - 1].2, run[0].3))
 }
 
 /// Told when something joins [`LINE`], for the thread that lands flights
@@ -5683,6 +5716,8 @@ impl Host {
             Some(_) => 0,
             None => line().target,
         };
+        static COALESCE: OnceLock<bool> = OnceLock::new();
+        let coalesce = *COALESCE.get_or_init(|| std::env::var_os("VICTORY_RZ_RELAY_COALESCE").is_some_and(|v| v == "1"));
         // SAFETY: the list's last run was waited for by this thread; live
         // buffers (the copies are held by the plans); the fence and the
         // event are this thread's.
@@ -5690,8 +5725,9 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
-                for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                let copies = check.as_ref().map_or(&pieces[..], |c| &c.copies[..]);
+                for (shadow, lo, hi, at) in relay_copy_runs(copies, coalesce) {
+                    list.CopyBufferRegion(&buffer, at, &shadow.buffer, lo as u64, (hi - lo) as u64);
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
