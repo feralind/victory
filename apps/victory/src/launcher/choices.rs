@@ -356,7 +356,8 @@ impl Choices {
         for (exe, cache) in [
             (current, ""),
             (OLD_EXE, r"%LOCALAPPDATA%\VIctory\cache-slaktarn"),
-            (PORT_EXE, ""),
+            // Port shares the Best cache: Play-Port.cmd always used it and its shaders match.
+            (PORT_EXE, r"%LOCALAPPDATA%\VIctory\cache-slaktarn"),
         ]
         .into_iter()
         .rev()
