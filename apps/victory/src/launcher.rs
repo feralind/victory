@@ -17,6 +17,7 @@ use std::process::{Command, Stdio};
 use std::ptr::null;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use cache::{Cache, CacheHealth, CheckedCache, build_id};
@@ -30,12 +31,13 @@ use windows_sys::Win32::System::JobObjects::{
 };
 
 const TITLE: &str = "game_scarlett_master.exe";
+const WARM_ALL_NOTE: &str = "The first run can take a long time for tens of thousands of pipelines. Cancel anytime and run Warm All again to resume.";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CANCELLED_CODE: u32 = 0xC000_013A;
 static BUSY: AtomicBool = AtomicBool::new(false);
-static CANCELLED: AtomicBool = AtomicBool::new(false);
 static CACHE_ACCESS: Mutex<()> = Mutex::new(());
-static ACTIVE_JOB: Mutex<Option<usize>> = Mutex::new(None);
+static PREPARATION: Cancellation = Cancellation::new();
+static CACHE_INSPECTION: Cancellation = Cancellation::new();
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Progress {
@@ -45,6 +47,34 @@ struct Progress {
     done: usize,
     total: usize,
     detail: String,
+    since: Option<Instant>,
+    note: Option<&'static str>,
+}
+
+impl Progress {
+    fn pending(title: &str, detail: &str, note: Option<&'static str>) -> Self {
+        Self {
+            step: 1,
+            steps: 1,
+            title: title.into(),
+            done: 0,
+            total: 0,
+            detail: detail.into(),
+            since: Some(Instant::now()),
+            note,
+        }
+    }
+
+    fn detail_at(&self, now: Instant) -> String {
+        match self.since {
+            Some(since) => format!(
+                "{} elapsed  \u{00b7}  {}",
+                fmt_elapsed(now.saturating_duration_since(since).as_secs()),
+                self.detail
+            ),
+            None => self.detail.clone(),
+        }
+    }
 }
 
 fn fmt_num(n: usize) -> String {
@@ -94,6 +124,8 @@ fn parse_progress(line: &str, job: Job, step: usize, steps: usize) -> Option<Pro
                 done: files_done,
                 total: files_total,
                 detail,
+                since: None,
+                note: job.note(),
             })
         }
         ["warm", done, total, cached, compiled, elapsed] => {
@@ -120,6 +152,8 @@ fn parse_progress(line: &str, job: Job, step: usize, steps: usize) -> Option<Pro
                 done,
                 total,
                 detail,
+                since: None,
+                note: job.note(),
             })
         }
         _ => None,
@@ -128,12 +162,38 @@ fn parse_progress(line: &str, job: Job, step: usize, steps: usize) -> Option<Pro
 
 /// Terminates the active headless build/warm job tree (if any).
 fn cancel() {
-    CANCELLED.store(true, Ordering::Release);
-    if let Ok(guard) = ACTIVE_JOB.lock()
-        && let Some(raw) = *guard
-    {
-        // SAFETY: valid Job Object handle owned while the child runs.
-        unsafe { TerminateJobObject(raw as HANDLE, CANCELLED_CODE) };
+    PREPARATION.cancel();
+}
+
+struct Cancellation {
+    requested: AtomicBool,
+    active: Mutex<Option<usize>>,
+}
+
+impl Cancellation {
+    const fn new() -> Self {
+        Self {
+            requested: AtomicBool::new(false),
+            active: Mutex::new(None),
+        }
+    }
+
+    fn reset(&self) {
+        self.requested.store(false, Ordering::Release);
+    }
+
+    fn requested(&self) -> bool {
+        self.requested.load(Ordering::Acquire)
+    }
+
+    fn cancel(&self) {
+        self.requested.store(true, Ordering::Release);
+        if let Ok(guard) = self.active.lock()
+            && let Some(raw) = *guard
+        {
+            // SAFETY: the lock protects the handle while the child runs.
+            unsafe { TerminateJobObject(raw as HANDLE, CANCELLED_CODE) };
+        }
     }
 }
 
@@ -146,6 +206,10 @@ enum Job {
 }
 
 impl Job {
+    fn note(self) -> Option<&'static str> {
+        (self == Self::WarmAll).then_some(WARM_ALL_NOTE)
+    }
+
     fn name(self) -> &'static str {
         match self {
             Job::Shaders => "Translating shaders",
@@ -170,6 +234,7 @@ struct Capabilities {
     shaders: bool,
     warm_used: bool,
     warm_all: bool,
+    warm_check: bool,
     warm_check_console: bool,
     warm_check_exe: bool,
     shader_progress: bool,
@@ -433,6 +498,7 @@ impl Launch {
             shaders,
             warm_used: warm.as_ref().is_some_and(|help| help.contains("--used")),
             warm_all: warm.is_some(),
+            warm_check: warm.as_ref().is_some_and(|help| help.contains("--check")),
             warm_check_console: warm.as_ref().is_some_and(|help| help.contains("--console")),
             warm_check_exe: warm.as_ref().is_some_and(|help| help.contains("[EXE]")),
             shader_progress: shaders && help(&["shaders", "--progress"]).is_some(),
@@ -441,8 +507,12 @@ impl Launch {
         }
     }
 
-    fn cache_health(&self, capabilities: Capabilities, cancellable: bool) -> Result<CacheHealth> {
-        if capabilities.warm_all {
+    fn cache_health(
+        &self,
+        capabilities: Capabilities,
+        cancellation: &Cancellation,
+    ) -> Result<CacheHealth> {
+        if capabilities.warm_check {
             let mut command = self.runtime_command(&self.exe);
             command.args(["warm", "--check"]).env("VICTORY_LOG", "warn");
             if capabilities.warm_check_console {
@@ -451,7 +521,7 @@ impl Launch {
             if capabilities.warm_check_exe {
                 command.arg(&self.game);
             }
-            let result = cache_output(&mut command, cancellable)?;
+            let result = cache_output(&mut command, cancellation)?;
             if result.status.success()
                 && let Some(counts) = String::from_utf8_lossy(&result.stdout)
                     .lines()
@@ -459,16 +529,16 @@ impl Launch {
             {
                 return Ok(CacheHealth::Checked(counts));
             }
-            anyhow::ensure!(
-                !cancellable || !CANCELLED.load(Ordering::Acquire),
-                "cache check cancelled"
-            );
         }
-        self.approximate_counts(capabilities, cancellable)
+        self.approximate_counts(capabilities, cancellation)
             .map(CacheHealth::Approximate)
     }
 
-    fn approximate_counts(&self, capabilities: Capabilities, cancellable: bool) -> Result<Counts> {
+    fn approximate_counts(
+        &self,
+        capabilities: Capabilities,
+        cancellation: &Cancellation,
+    ) -> Result<Counts> {
         let approx = !capabilities.status;
         let own = std::env::current_exe()?;
         let mut cmd = self.runtime_command(if approx { &own } else { &self.exe });
@@ -486,7 +556,7 @@ impl Launch {
                 cmd.env_remove("VICTORY_PARTICLE_KNEE");
             }
         }
-        let result = cache_output(&mut cmd, cancellable)?;
+        let result = cache_output(&mut cmd, cancellation)?;
         anyhow::ensure!(
             result.status.success(),
             "Cache status check failed: {}",
@@ -499,13 +569,17 @@ impl Launch {
     }
 }
 
-fn cache_output(command: &mut Command, cancellable: bool) -> Result<std::process::Output> {
+fn cache_output(
+    command: &mut Command,
+    cancellation: &Cancellation,
+) -> Result<std::process::Output> {
+    anyhow::ensure!(!cancellation.requested(), "cache check cancelled");
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .context("starting the cache status check")?;
-    let _guard = attach_job(&mut child, cancellable)?;
+    let _guard = attach_job(&mut child, cancellation)?;
     Ok(child.wait_with_output()?)
 }
 
@@ -532,10 +606,20 @@ fn start(window: HWND, requested: Vec<Job>, c: Choices) {
     if BUSY.swap(true, Ordering::AcqRel) {
         return;
     }
-    CANCELLED.store(false, Ordering::Release);
+    PREPARATION.reset();
+    if let Some(&job) = requested.first().filter(|&&job| job != Job::Play) {
+        window::progress(
+            window,
+            Some(Progress::pending(
+                job.name(),
+                "Checking the selected build...",
+                job.note(),
+            )),
+        );
+    }
     let target = window as usize;
     std::thread::spawn(move || {
-        let mut last = Job::Play;
+        let mut last = requested.first().copied().unwrap_or(Job::Play);
         let result = (|| -> Result<u32> {
             let launch = Launch::new(&c, build_cache(&c)?.dir)?;
             anyhow::ensure!(launch.game.is_file(), "the game's executable was not found");
@@ -550,17 +634,14 @@ fn start(window: HWND, requested: Vec<Job>, c: Choices) {
                 window::status(target as HWND, "Checking the selected build's cache ...");
                 window::progress(
                     target as HWND,
-                    Some(Progress {
-                        step: 1,
-                        steps: 1,
-                        title: "Checking cache".into(),
-                        done: 0,
-                        total: 0,
-                        detail: "Reading the shader and pipeline inventories...".into(),
-                    }),
+                    Some(Progress::pending(
+                        "Checking cache",
+                        "Reading the shader and pipeline inventories...",
+                        None,
+                    )),
                 );
-                let result = launch.cache_health(capabilities, true);
-                if CANCELLED.load(Ordering::Acquire) {
+                let result = launch.cache_health(capabilities, &PREPARATION);
+                if PREPARATION.requested() {
                     return Ok(CANCELLED_CODE);
                 }
                 let counts = result?;
@@ -579,7 +660,7 @@ fn start(window: HWND, requested: Vec<Job>, c: Choices) {
             let prep_steps = jobs.iter().filter(|j| **j != Job::Play).count();
             let prep_log = launch.logs.join("launcher-output.txt");
             for (i, job) in jobs.into_iter().enumerate() {
-                if CANCELLED.load(Ordering::Acquire) {
+                if PREPARATION.requested() {
                     return Ok(CANCELLED_CODE);
                 }
                 anyhow::ensure!(
@@ -591,7 +672,7 @@ fn start(window: HWND, requested: Vec<Job>, c: Choices) {
                 window::status(target as HWND, &format!("{} ...", job.name()));
                 let failed = if job == Job::Play {
                     window::progress(target as HWND, None);
-                    play(&launch, &c, target as HWND)?
+                    play(&launch, target as HWND)?
                 } else {
                     run_with_progress(
                         job,
@@ -600,11 +681,11 @@ fn start(window: HWND, requested: Vec<Job>, c: Choices) {
                         &launch,
                         &prep_log,
                         i > 0,
-                        target as HWND,
                         match job {
                             Job::Shaders => capabilities.shader_progress,
                             _ => capabilities.warm_progress,
                         },
+                        |p| window::progress(target as HWND, Some(p)),
                     )?
                 };
                 if failed != 0 {
@@ -625,13 +706,18 @@ fn start(window: HWND, requested: Vec<Job>, c: Choices) {
     });
 }
 
-fn play(launch: &Launch, c: &Choices, window: HWND) -> Result<u32> {
+fn play_command(launch: &Launch) -> Command {
+    let mut command = launch.command(Job::Play);
+    command
+        .arg(&launch.game)
+        .args(["--console", launch.console.as_str(), "--execute"]);
+    command
+}
+
+fn play(launch: &Launch, window: HWND) -> Result<u32> {
     let out = fs::File::create(launch.logs.join(format!("{}.log", launch.stamp)))?;
     let err = fs::File::create(launch.logs.join(format!("{}.err", launch.stamp)))?;
-    let mut child = launch
-        .command(Job::Play)
-        .arg(&launch.game)
-        .args(["--console", c.console.as_str(), "--execute"])
+    let mut child = play_command(launch)
         .stdout(out)
         .stderr(err)
         .spawn()
@@ -677,7 +763,9 @@ mod tests {
     #[test]
     fn commands_use_the_selected_build_and_tree() -> Result<()> {
         let exe = r"H:\Runtime Copies\custom\target\diag\valhalla.exe";
-        let c = Choices::from_ini(&format!("SELECTED_BUILD={exe}\nBUILD_EXE_00000000={exe}\n"))?;
+        let c = Choices::from_ini(&format!(
+            "CONSOLE=series-x\nSELECTED_BUILD={exe}\nBUILD_EXE_00000000={exe}\n"
+        ))?;
         let launch = Launch::new(&c, PathBuf::from("cache"))?;
         for (job, args) in [
             (Job::Play, &["run"][..]),
@@ -693,6 +781,31 @@ mod tests {
             );
             assert_eq!(cmd.get_args().collect::<Vec<_>>(), args);
         }
+        let cmd = play_command(&launch);
+        assert_eq!(cmd.get_program(), exe);
+        assert_eq!(cmd.get_current_dir(), Some(launch.cwd.as_path()));
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            [
+                std::ffi::OsStr::new("run"),
+                launch.game.as_os_str(),
+                std::ffi::OsStr::new("--console"),
+                std::ffi::OsStr::new("series-x"),
+                std::ffi::OsStr::new("--execute"),
+            ],
+        );
+        let explicit = cmd
+            .get_envs()
+            .filter_map(|(key, value)| {
+                Some((key.to_str()?.to_owned(), value?.to_str()?.to_owned()))
+            })
+            .collect::<Env>();
+        assert_eq!(explicit, launch.env);
+        assert_eq!(
+            explicit["VICTORY_GAME_DIR"],
+            launch.game.parent().unwrap().to_str().unwrap()
+        );
+        assert_eq!(explicit["VICTORY_CACHE_DIR"], "cache");
         Ok(())
     }
 
@@ -704,22 +817,102 @@ mod tests {
         let p = parse_progress("PROGRESS warm 5 20 0 5 65", Job::Warm, 2, 2).unwrap();
         assert_eq!((p.done, p.total, p.step, p.steps), (5, 20, 2, 2));
         assert!(p.detail.contains("1m 05s"));
+        assert!(p.since.is_none());
+    }
+
+    #[test]
+    fn fallback_reports_elapsed_output_and_read_only_cache_activity() -> Result<()> {
+        let cache = tempfile::tempdir()?;
+        let pipelines = cache.path().join("pipelines");
+        fs::create_dir(&pipelines)?;
+        let done = pipelines.join("warm-done.txt");
+        let log = pipelines.join("warm-log.txt");
+        fs::write(&done, "prior run\n")?;
+        fs::write(&log, "prior log\n")?;
+
+        let mut activity = Activity::new(Job::WarmAll, 2, 3, cache.path());
+        let p = activity.sample(cache.path()).unwrap();
+        let since = p.since.unwrap();
+        assert_eq!((p.step, p.steps, p.total), (2, 3, 0));
+        assert!(p.note.unwrap().contains("resume"));
+        assert!(p.detail_at(since).contains("0s elapsed"));
+        assert!(
+            p.detail_at(since + Duration::from_secs(61))
+                .contains("1m 01s elapsed")
+        );
+        assert_eq!(p.detail, "Waiting for runtime output...");
+
+        activity.line(&"a".repeat(200));
+        activity.line("   ");
+        let line = activity.sample(cache.path()).unwrap().detail;
+        assert_eq!(line.chars().count(), 101);
+        assert!(line.ends_with('…'));
+
+        fs::write(&log, "prior log\nnew log\n")?;
+        assert!(
+            activity
+                .sample(cache.path())
+                .unwrap()
+                .detail
+                .contains("warm log")
+        );
+        fs::write(&done, "prior run\nnew result\n")?;
+        assert!(
+            activity
+                .sample(cache.path())
+                .unwrap()
+                .detail
+                .contains("results")
+        );
+        assert_eq!(fs::read_to_string(done)?, "prior run\nnew result\n");
+        assert_eq!(fs::read_to_string(log)?, "prior log\nnew log\n");
+        Ok(())
+    }
+
+    #[test]
+    fn cancelling_an_inspection_leaves_preparation_running() -> Result<()> {
+        let prepare = Cancellation::new();
+        let inspect = Cancellation::new();
+        let start = || {
+            Command::new("ping.exe")
+                .args(["-n", "8", "127.0.0.1"])
+                .stdout(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+        };
+        let mut prep_child = start()?;
+        let _prep_job = attach_job(&mut prep_child, &prepare)?;
+        let mut inspect_child = start()?;
+        let _inspect_job = attach_job(&mut inspect_child, &inspect)?;
+
+        inspect.cancel();
+        assert_eq!(inspect_child.wait()?.code(), Some(CANCELLED_CODE as i32));
+        assert!(prep_child.try_wait()?.is_none());
+        prepare.cancel();
+        assert_eq!(prep_child.wait()?.code(), Some(CANCELLED_CODE as i32));
+        Ok(())
     }
 }
 
-/// Guard that binds a spawned child to a kill-on-close Job Object and exposes
-/// it in [`ACTIVE_JOB`] so [`cancel`] kills the entire process tree.
-struct JobGuard(HANDLE);
+/// Binds a spawned child to a kill-on-close Job Object so cancellation
+/// terminates the entire process tree.
+struct JobGuard<'a> {
+    handle: HANDLE,
+    cancellation: &'a Cancellation,
+}
 
-impl JobGuard {
-    fn attach(process: HANDLE, cancellable: bool) -> Result<Self> {
+impl<'a> JobGuard<'a> {
+    fn attach(process: HANDLE, cancellation: &'a Cancellation) -> Result<Self> {
         // SAFETY: standard Win32 Job Object creation and assignment.
         unsafe {
             let h = CreateJobObjectW(null(), null());
             if h.is_null() {
                 return Err(std::io::Error::last_os_error()).context("creating a preparation job");
             }
-            let job = Self(h);
+            let job = Self {
+                handle: h,
+                cancellation,
+            };
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             if SetInformationJobObject(
@@ -736,7 +929,7 @@ impl JobGuard {
                 return Err(std::io::Error::last_os_error())
                     .context("attaching the preparation process");
             }
-            if cancellable && let Ok(mut slot) = ACTIVE_JOB.lock() {
+            if let Ok(mut slot) = cancellation.active.lock() {
                 *slot = Some(h as usize);
             }
             Ok(job)
@@ -744,20 +937,23 @@ impl JobGuard {
     }
 }
 
-impl Drop for JobGuard {
+impl Drop for JobGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut slot) = ACTIVE_JOB.lock()
-            && *slot == Some(self.0 as usize)
+        if let Ok(mut slot) = self.cancellation.active.lock()
+            && *slot == Some(self.handle as usize)
         {
             *slot = None;
         }
         // SAFETY: owned handle returned by `CreateJobObjectW`.
-        unsafe { CloseHandle(self.0) };
+        unsafe { CloseHandle(self.handle) };
     }
 }
 
-fn attach_job(child: &mut std::process::Child, cancellable: bool) -> Result<JobGuard> {
-    let guard = match JobGuard::attach(child.as_raw_handle() as HANDLE, cancellable) {
+fn attach_job<'a>(
+    child: &mut std::process::Child,
+    cancellation: &'a Cancellation,
+) -> Result<JobGuard<'a>> {
+    let guard = match JobGuard::attach(child.as_raw_handle() as HANDLE, cancellation) {
         Ok(job) => job,
         Err(error) => {
             let _ = child.kill();
@@ -765,10 +961,64 @@ fn attach_job(child: &mut std::process::Child, cancellable: bool) -> Result<JobG
             return Err(error);
         }
     };
-    if cancellable && CANCELLED.load(Ordering::Acquire) {
-        cancel();
+    if cancellation.requested() {
+        cancellation.cancel();
     }
     Ok(guard)
+}
+
+struct Activity {
+    fallback: Option<Progress>,
+    warm_lengths: Option<[u64; 2]>,
+}
+
+impl Activity {
+    fn new(job: Job, step: usize, steps: usize, cache: &Path) -> Self {
+        let mut progress =
+            Progress::pending(job.name(), "Waiting for runtime output...", job.note());
+        progress.step = step;
+        progress.steps = steps;
+        Self {
+            fallback: Some(progress),
+            warm_lengths: matches!(job, Job::Warm | Job::WarmAll).then(|| warm_lengths(cache)),
+        }
+    }
+
+    fn line(&mut self, line: &str) {
+        let line = line.trim();
+        if let Some(progress) = &mut self.fallback
+            && !line.is_empty()
+        {
+            let mut chars = line.chars().filter(|ch| !ch.is_control());
+            let mut detail: String = chars.by_ref().take(100).collect();
+            if chars.next().is_some() {
+                detail.push('…');
+            }
+            if !detail.is_empty() {
+                progress.detail = detail;
+            }
+        }
+    }
+
+    fn sample(&mut self, cache: &Path) -> Option<Progress> {
+        let progress = self.fallback.as_mut()?;
+        if let Some(previous) = &mut self.warm_lengths {
+            let lengths = warm_lengths(cache);
+            if lengths[0] > previous[0] {
+                progress.detail = "Pipeline results are being recorded".into();
+            } else if lengths[1] > previous[1] {
+                progress.detail = "Pipeline workers are writing to the warm log".into();
+            }
+            *previous = lengths;
+        }
+        Some(progress.clone())
+    }
+}
+
+fn warm_lengths(cache: &Path) -> [u64; 2] {
+    ["warm-done.txt", "warm-log.txt"].map(|file| {
+        fs::metadata(cache.join("pipelines").join(file)).map_or(0, |metadata| metadata.len())
+    })
 }
 
 /// Runs a headless shader-translation or pipeline-warming child process with
@@ -781,8 +1031,8 @@ fn run_with_progress(
     launch: &Launch,
     log_path: &Path,
     append_log: bool,
-    window: HWND,
     supports_progress: bool,
+    publish: impl Fn(Progress) + Sync,
 ) -> Result<u32> {
     let mut cmd = launch.command(job);
     if job == Job::Shaders {
@@ -804,54 +1054,68 @@ fn run_with_progress(
         .append(append_log)
         .truncate(!append_log)
         .open(log_path)?;
+    let mut activity = Activity::new(job, step, steps, &launch.cache);
+    publish(activity.sample(&launch.cache).unwrap());
     let mut child = cmd
         .spawn()
         .with_context(|| format!("{} could not be started", job.name()))?;
-    let _job_guard = attach_job(&mut child, true)?;
+    let job_guard = attach_job(&mut child, &PREPARATION)?;
+    let mut log_file = log_file;
+    let _ = writeln!(log_file, "=== {} ===", job.name());
+    let log = Mutex::new(log_file);
+    let activity = Mutex::new(activity);
 
-    let log = std::sync::Arc::new(Mutex::new(log_file));
-    if let Ok(mut f) = log.lock() {
-        let _ = writeln!(f, "=== {} ===", job.name());
-    }
-
-    // Drain stderr on a helper thread so the pipe can never deadlock.
-    let stderr_handle = child.stderr.take().map(|err| {
-        let log = std::sync::Arc::clone(&log);
-        std::thread::spawn(move || {
-            for line in BufReader::new(err).lines().map_while(Result::ok) {
-                if let Ok(mut f) = log.lock() {
-                    let _ = writeln!(f, "{line}");
+    let read = |pipe: &mut dyn std::io::Read, stdout: bool| {
+        for bytes in BufReader::new(pipe).split(b'\n').map_while(Result::ok) {
+            let line = String::from_utf8_lossy(&bytes);
+            let line = line.trim_end_matches('\r');
+            {
+                let mut activity = activity.lock().unwrap_or_else(|e| e.into_inner());
+                if stdout && let Some(p) = parse_progress(line, job, step, steps) {
+                    activity.fallback = None;
+                    publish(p);
+                    continue;
                 }
+                activity.line(line);
             }
-        })
-    });
-
-    window::progress(
-        window,
-        Some(Progress {
-            step,
-            steps,
-            title: job.name().to_owned(),
-            done: 0,
-            total: 0,
-            detail: "Starting...".to_owned(),
-        }),
-    );
-
-    if let Some(out) = child.stdout.take() {
-        for line in BufReader::new(out).lines().map_while(Result::ok) {
-            if let Some(p) = parse_progress(&line, job, step, steps) {
-                window::progress(window, Some(p));
-            } else if let Ok(mut f) = log.lock() {
+            if let Ok(mut f) = log.lock() {
                 let _ = writeln!(f, "{line}");
             }
         }
-    }
-    if let Some(h) = stderr_handle {
-        let _ = h.join();
-    }
-    let code = child.wait()?.code().unwrap_or(-1) as u32;
-    Ok(if CANCELLED.load(Ordering::Acquire) {
+    };
+    // Drain both pipes independently so elapsed time and cache activity can be
+    // shown even when the runtime has nothing to log or writes only to stderr.
+    let code = std::thread::scope(|scope| {
+        let read = &read;
+        if let Some(mut out) = child.stdout.take() {
+            scope.spawn(move || read(&mut out, true));
+        }
+        if let Some(mut err) = child.stderr.take() {
+            scope.spawn(move || read(&mut err, false));
+        }
+        let mut next_sample = Instant::now() + Duration::from_secs(2);
+        let result = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status.code().unwrap_or(-1) as u32),
+                Err(error) => break Err(error),
+                Ok(None) => {}
+            }
+            let now = Instant::now();
+            if now >= next_sample {
+                let mut activity = activity.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(progress) = activity.sample(&launch.cache) {
+                    publish(progress);
+                }
+                next_sample = now + Duration::from_secs(2);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        // Close the job before joining the readers in case a descendant still
+        // holds a pipe open after the parent exits.
+        drop(job_guard);
+        result
+    })?;
+    Ok(if PREPARATION.requested() {
         CANCELLED_CODE
     } else {
         code

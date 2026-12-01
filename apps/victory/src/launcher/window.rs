@@ -5,12 +5,14 @@
 
 #[cfg(test)]
 use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use anyhow::Result;
 use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -30,6 +32,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, ReleaseCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
     VK_RETURN,
 };
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::choices::{
@@ -39,8 +42,8 @@ use super::choices::{
     TEXTURES, THIN, TITLE_PRIORITIES, extra, game_path, same_path,
 };
 use super::{
-    BUSY, CANCELLED_CODE, Cache, CacheHealth, Capabilities, Job, Launch, Progress, TITLE,
-    build_cache, cancel, fmt_num, keep, start, wide,
+    BUSY, CACHE_INSPECTION, CANCELLED_CODE, Cache, CacheHealth, Capabilities, Job, Launch,
+    Progress, TITLE, WARM_ALL_NOTE, build_cache, cancel, fmt_num, keep, start, wide,
 };
 
 /// A job is over: its exit code, and what it was.
@@ -49,6 +52,7 @@ const UPDATE_PROGRESS: u32 = WM_APP + 2;
 const HIDE_MAIN: u32 = WM_APP + 3;
 const CACHE_UPDATED: u32 = WM_APP + 4;
 const CACHE_TIMER: usize = 1;
+const PROGRESS_TIMER: usize = 2;
 const BUILD_HELP: &str = "Choose the Valhalla executable used to play and prepare the cache.";
 const OLD_BUILD_HELP: &str = "F1, keyboard and mouse, and fixes work on Port and newer builds.";
 const MOUSE_LEAVE: u32 = 0x2a3;
@@ -871,7 +875,7 @@ const WIDGETS: &[Widget] = &[
         Scope::Tab(Tab::Tools),
         "WARM ALL",
         [478, 416, 204, 33],
-        "Prepare all recorded (optional).",
+        "The first run can take a while.",
     ),
     button(
         What::ToolsLogs,
@@ -1327,6 +1331,7 @@ fn widget_help(w: &Widget, s: &State) -> &'static str {
         What::Shaders | What::Warm | What::WarmAll if s.capabilities.is_none() => {
             "Checking which preparation commands this build supports."
         }
+        What::WarmAll => WARM_ALL_NOTE,
         _ => w.help,
     }
 }
@@ -2571,22 +2576,10 @@ fn draw_bottom_bar(c: &Canvas, s: &State) {
             let bar = [x, area.at[1] + 27, w, 10];
             c.round_argb(bar, 5, 0x24ffffff);
             c.stroke_round_argb(bar, 5, 1.0, 0x40ffffff);
-            let fill_w = if p.total > 0 {
-                let ratio = p.done.min(p.total) as f64 / p.total as f64;
-                ((w as f64) * ratio).round() as i32
-            } else {
-                (w / 4).max(40)
-            };
-            if fill_w > 0 {
-                let fill = [bar[0], bar[1], fill_w.clamp(10, w), bar[3]];
-                if p.total > 0 && p.done >= p.total {
-                    c.round_argb(fill, 5, 0xff00_0000 | TEAL);
-                } else {
-                    c.gradient_h_argb(fill, 5, 0xff00_0000 | ROSE_BRIGHT, 0xff00_0000 | ORANGE);
-                }
-            }
+            let now = Instant::now();
+            draw_progress_fill(c, bar, p, animation_time(now));
             c.text(
-                &p.detail,
+                &p.detail_at(now),
                 [x, area.at[1] + 42, w, 20],
                 12,
                 400,
@@ -2783,9 +2776,43 @@ fn paint_surface(window: HWND, width: i32, height: i32, draw_surface: impl FnOnc
 }
 
 const PROGRESS_WIDTH: i32 = 516;
-const PROGRESS_HEIGHT: i32 = 146;
+const PROGRESS_HEIGHT: i32 = 192;
+const PROGRESS_CANCEL: [i32; 4] = [380, 144, 114, 34];
 
-fn paint_progress(canvas: &Canvas, p: &Progress) {
+fn animation_time(now: Instant) -> u128 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    now.saturating_duration_since(*EPOCH.get_or_init(|| now))
+        .as_millis()
+}
+
+fn draw_progress_fill(canvas: &Canvas, [x, y, width, height]: [i32; 4], p: &Progress, ms: u128) {
+    let radius = height / 2;
+    if p.total > 0 && p.done >= p.total {
+        canvas.round_argb([x, y, width, height], radius, 0xff00_0000 | TEAL);
+        return;
+    }
+    let (offset, filled) = if p.total == 0 {
+        let filled = width / 5;
+        let phase = (ms % 2200) as i32;
+        let position = phase.min(2200 - phase);
+        ((width - filled) * position / 1100, filled)
+    } else {
+        (
+            0,
+            (p.done as f64 * f64::from(width) / p.total as f64).round() as i32,
+        )
+    };
+    if filled > 0 {
+        canvas.gradient_h_argb(
+            [x + offset, y, filled, height],
+            radius.min(filled / 2),
+            0xff00_0000 | ROSE_BRIGHT,
+            0xff00_0000 | ORANGE,
+        );
+    }
+}
+
+fn paint_progress(canvas: &Canvas, p: &Progress, now: Instant, animation_ms: u128) {
     canvas.gradient_diag_argb(
         [0, 0, PROGRESS_WIDTH, PROGRESS_HEIGHT],
         0xff231736,
@@ -2797,32 +2824,23 @@ fn paint_progress(canvas: &Canvas, p: &Progress) {
         p.title.clone()
     };
     canvas.text(&title, [22, 13, 472, 28], 16, 700, INK, LINE);
-    canvas.text(&p.detail, [22, 48, 472, 23], 13, 400, SUBTEXT, LINE);
+    canvas.text(&p.detail_at(now), [22, 48, 472, 23], 13, 400, SUBTEXT, LINE);
     let bar = [22, 79, 472, 9];
     canvas.round_argb(bar, 4, 0x40ffffff);
-    let filled = if p.total == 0 {
-        90
-    } else {
-        (p.done.min(p.total) * 472 / p.total) as i32
-    };
-    if filled > 0 {
-        canvas.gradient_h_argb(
-            [22, 79, filled, 9],
-            4,
-            0xff00_0000 | ROSE_BRIGHT,
-            0xff00_0000 | ORANGE,
-        );
+    draw_progress_fill(canvas, bar, p, animation_ms);
+    if let Some(note) = p.note {
+        canvas.text(note, [22, 99, 472, 39], 13, 400, SUBTEXT, DT_WORDBREAK);
     }
     canvas.text(
         "Click Cancel or press Esc to stop",
-        [22, 98, 335, 34],
+        [22, PROGRESS_CANCEL[1], 335, 34],
         12,
         400,
         SUBTEXT,
         LINE,
     );
-    canvas.round_argb([380, 98, 114, 34], 3, 0x30ffffff);
-    canvas.text("CANCEL", [380, 98, 114, 34], 12, 700, INK, LINE | DT_CENTER);
+    canvas.round_argb(PROGRESS_CANCEL, 3, 0x30ffffff);
+    canvas.text("CANCEL", PROGRESS_CANCEL, 12, 700, INK, LINE | DT_CENTER);
 }
 
 unsafe extern "system" fn progress_proc(
@@ -2836,7 +2854,8 @@ unsafe extern "system" fn progress_proc(
             paint_surface(window, PROGRESS_WIDTH, PROGRESS_HEIGHT, |canvas| {
                 with(|s| {
                     if let Some(progress) = &s.progress {
-                        paint_progress(canvas, progress);
+                        let now = Instant::now();
+                        paint_progress(canvas, progress, now, animation_time(now));
                     }
                 });
             });
@@ -2846,11 +2865,12 @@ unsafe extern "system" fn progress_proc(
         WM_CLOSE | WM_KEYDOWN | WM_LBUTTONUP => {
             let x = i32::from(l as u16 as i16);
             let y = i32::from((l >> 16) as u16 as i16);
+            let [left, top, width, height] = PROGRESS_CANCEL;
             if message == WM_CLOSE
                 || (message == WM_KEYDOWN && w == usize::from(VK_ESCAPE))
                 || (message == WM_LBUTTONUP
-                    && (px(380)..px(494)).contains(&x)
-                    && (px(98)..px(132)).contains(&y))
+                    && (px(left)..px(left + width)).contains(&x)
+                    && (px(top)..px(top + height)).contains(&y))
             {
                 cancel();
             }
@@ -2918,6 +2938,9 @@ fn refresh_cache(window: HWND) {
         s.cache_revision = s.cache_revision.wrapping_add(1);
         s.health = None;
         s.cache_error = None;
+        if s.checking_cache {
+            CACHE_INSPECTION.cancel();
+        }
     });
     // SAFETY: a coalescing timer owned by our window.
     unsafe { SetTimer(window, CACHE_TIMER, 350, None) };
@@ -2932,6 +2955,7 @@ fn inspect_cache(window: HWND) {
         if s.checking_cache {
             return None;
         }
+        CACHE_INSPECTION.reset();
         s.checking_cache = true;
         Some((s.cache_revision, s.choices.clone()))
     })
@@ -2963,7 +2987,9 @@ fn inspect_cache(window: HWND) {
                 unsafe { PostMessageW(target as HWND, CACHE_UPDATED, 0, 0) };
             }
             if current && game_path(&choices).is_file() {
-                return launch.cache_health(capabilities, false).map(Some);
+                return launch
+                    .cache_health(capabilities, &CACHE_INSPECTION)
+                    .map(Some);
             }
             Result::Ok(None)
         })();
@@ -3375,10 +3401,20 @@ fn act(window: HWND, what: What) {
         }
         What::ToolsLogs => {
             let logs = chosen(window).logs();
-            if let Err(error) = std::fs::create_dir_all(&logs)
-                .and_then(|()| std::process::Command::new("explorer.exe").arg(logs).spawn())
-            {
+            if let Err(error) = std::fs::create_dir_all(&logs) {
                 say(window, &format!("Could not open the log folder: {error}"));
+                return;
+            }
+            let path: Vec<u16> = logs.as_os_str().encode_wide().chain([0]).collect();
+            // SAFETY: a window we own and a NUL-terminated directory path.
+            let result = unsafe {
+                ShellExecuteW(window, null(), path.as_ptr(), null(), null(), SW_SHOWNORMAL)
+            } as isize;
+            if result <= 32 {
+                say(
+                    window,
+                    &format!("Could not open the log folder (shell error {result})."),
+                );
             }
             return;
         }
@@ -3537,6 +3573,13 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             inspect_cache(window);
             0
         }
+        WM_TIMER if w == PROGRESS_TIMER => {
+            if let Some(dialog) = with(|s| s.progress_window as HWND) {
+                again(dialog);
+            }
+            again(window);
+            0
+        }
         CACHE_UPDATED => {
             if w != 0 {
                 // SAFETY: retry once the preceding check has completed.
@@ -3552,6 +3595,11 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             0
         }
         WM_KEYDOWN if w == usize::from(VK_ESCAPE) => {
+            if with(|s| s.progress.is_some()).unwrap_or(false) {
+                cancel();
+                status(window, "Cancelling...");
+                return 0;
+            }
             // SAFETY: a message to our window.
             unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
             0
@@ -3570,12 +3618,21 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             0
         }
         UPDATE_PROGRESS => {
-            if let Some((dialog, active)) =
-                with(|s| (s.progress_window as HWND, s.progress.is_some()))
-            {
+            if let Some((dialog, active, animated)) = with(|s| {
+                (
+                    s.progress_window as HWND,
+                    s.progress.is_some(),
+                    s.progress.as_ref().is_some_and(|p| p.total == 0),
+                )
+            }) {
                 // SAFETY: both windows are owned by this thread.
                 unsafe {
                     ShowWindow(dialog, if active { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                    if animated {
+                        SetTimer(window, PROGRESS_TIMER, 50, None);
+                    } else {
+                        KillTimer(window, PROGRESS_TIMER);
+                    }
                 }
                 again(dialog);
             }
@@ -3801,6 +3858,7 @@ pub(super) fn run(first: Choices, current: String) -> Result<()> {
             // Return and Escape in a text field go to the window; Q/E stay free for typing.
             if message.message == WM_KEYDOWN
                 && message.hwnd != window
+                && message.hwnd != progress_window
                 && (message.wParam == usize::from(VK_RETURN)
                     || message.wParam == usize::from(VK_ESCAPE))
             {
@@ -3975,7 +4033,7 @@ mod tests {
                     Tab::Controls => WIDGETS
                         .iter()
                         .position(|w| w.what == What::Toggle(FILL_VERIFY)),
-                    Tab::Tools => WIDGETS.iter().position(|w| w.what == What::Warm),
+                    Tab::Tools => WIDGETS.iter().position(|w| w.what == What::WarmAll),
                     _ => first_inspectable(tab),
                 },
                 status: "Ready.".into(),
@@ -4104,6 +4162,8 @@ mod tests {
                     total: 2_000,
                     detail: "1,280 / 2,000  \u{00b7}  420 cached, 860 compiled  \u{00b7}  14s"
                         .into(),
+                    since: None,
+                    note: None,
                 }),
             },
         ] {
@@ -4141,6 +4201,63 @@ mod tests {
                 DeleteDC(dc);
                 ReleaseDC(null_mut(), screen);
             }
+        }
+
+        let mut fallback = Progress::pending(
+            Job::WarmAll.name(),
+            "Pipeline results are being recorded",
+            Job::WarmAll.note(),
+        );
+        let now = Instant::now();
+        fallback.since = Some(now - std::time::Duration::from_secs(42));
+        // SAFETY: GDI+ is initialized above, and the DIB is selected until
+        // both frames have been painted and copied.
+        unsafe {
+            let screen = GetDC(null_mut());
+            let dc = CreateCompatibleDC(screen);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: PROGRESS_WIDTH,
+                    biHeight: -PROGRESS_HEIGHT,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut c_void = null_mut();
+            let dib = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            assert!(!dib.is_null() && !bits.is_null());
+            let old = SelectObject(dc, dib);
+            SetBkMode(dc, TRANSPARENT as i32);
+            let len = (PROGRESS_WIDTH * PROGRESS_HEIGHT * 4) as usize;
+            let render = |frame| {
+                let mut graphics = null_mut();
+                assert_eq!(GdipCreateFromHDC(dc, &mut graphics), Ok);
+                GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+                paint_progress(&Canvas { graphics, dc }, &fallback, now, frame);
+                GdipDeleteGraphics(graphics);
+                GdiFlush();
+                std::slice::from_raw_parts(bits.cast::<u8>(), len).to_vec()
+            };
+            let first = render(300);
+            let second = render(780);
+            let bar_pixel = ((82 * PROGRESS_WIDTH + 140) * 4) as usize;
+            assert_ne!(
+                first[bar_pixel..bar_pixel + 3],
+                second[bar_pixel..bar_pixel + 3]
+            );
+            if let Some(dir) = &dump_dir {
+                std::fs::write(dir.join("progress-fallback.bgra"), first).unwrap();
+                std::fs::write(dir.join("progress-fallback-later.bgra"), second).unwrap();
+            }
+            SelectObject(dc, old);
+            DeleteObject(dib);
+            DeleteDC(dc);
+            ReleaseDC(null_mut(), screen);
+            GdiplusShutdown(token);
         }
     }
 }
