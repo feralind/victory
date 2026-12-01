@@ -75,6 +75,8 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_FG_UI_LAYER", r"1"),
     ("VICTORY_PLACED_UAV_LATE", r"1"),
     ("VICTORY_FAST_PAGE_QUERY", r"1"),
+    // 3-run A/B 2026-11-30: 99% of list staging uploads reused, fps unchanged.
+    ("VICTORY_UPLOAD_POOL", r"1"),
     ("VICTORY_NO_ECOQOS", r"1"),
     ("VICTORY_CPU_SETS", r"1"),
     ("VICTORY_FG_SENT_AHEAD", r"1"),
