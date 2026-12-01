@@ -16,6 +16,8 @@ pub(super) struct CheckedCache {
     pub(super) shaders_fresh: bool,
     pub(super) shaders_any: bool,
     pub(super) shaders_count: usize,
+    /// Newer runtimes append how many shaders a translation would add.
+    pub(super) shaders_missing: Option<usize>,
     pub(super) used: PipelineCounts,
     pub(super) known: PipelineCounts,
 }
@@ -50,6 +52,7 @@ impl CheckedCache {
             shaders_fresh: flag("shaders_fresh")?,
             shaders_any: flag("shaders_any")?,
             shaders_count: number("shaders_count")?,
+            shaders_missing: number("shaders_missing"),
             used: pipelines("used_total", "used_missing")?,
             known: pipelines("known_total", "known_missing")?,
         })
@@ -305,6 +308,9 @@ mod tests {
             }
         );
         assert!(!CacheHealth::Checked(counts).needs_translate());
+        assert_eq!(counts.shaders_missing, None);
+        let newer = CheckedCache::parse(&format!("{line} shaders_missing=29")).unwrap();
+        assert_eq!(newer.shaders_missing, Some(29));
     }
 
     #[test]

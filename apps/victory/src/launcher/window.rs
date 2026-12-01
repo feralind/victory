@@ -1880,8 +1880,10 @@ fn shaders_status(health: CacheHealth, suffix: &str) -> String {
             format!("Up to date ({})", fmt_num(c.shaders_count))
         }
         CacheHealth::Checked(c) if !c.shaders_any => "Needs translating (empty)".into(),
-        // The protocol reports the size of the last translation, not how many new entries are missing.
-        CacheHealth::Checked(_) => "Needs translating".into(),
+        CacheHealth::Checked(c) => match c.shaders_missing {
+            Some(n) if n > 0 => format!("{} need translating", fmt_num(n)),
+            _ => "Needs translating".into(),
+        },
         CacheHealth::Approximate(_) if !health.needs_translate() => format!("Up to date{suffix}"),
         CacheHealth::Approximate(c) => {
             format!(
@@ -4008,6 +4010,7 @@ mod tests {
             shaders_fresh: true,
             shaders_any: true,
             shaders_count: 15_175,
+            shaders_missing: None,
             used: PipelineCounts {
                 total: 2_000,
                 missing: 720,
