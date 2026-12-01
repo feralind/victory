@@ -3025,7 +3025,7 @@ fn inspect_cache(window: HWND) {
         let result = (|| -> Result<Option<CacheHealth>> {
             let mut cache = build_cache(&choices)?;
             let launch = Launch::new(&choices, cache.dir.clone())?;
-            let capabilities = launch.capabilities();
+            let capabilities = launch.probe_capabilities(&CACHE_INSPECTION);
             let current = with(|s| {
                 if s.cache_revision != revision {
                     return false;
@@ -3778,6 +3778,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             0
         }
         WM_DESTROY => {
+            CACHE_INSPECTION.cancel();
             // SAFETY: ends this thread's message loop.
             unsafe { PostQuitMessage(0) };
             0

@@ -306,7 +306,7 @@ fn run(window: HWND, c: &Choices, began: Instant) -> Result<Report> {
     let summary = launch.logs.join(format!("overnight-{stamp}.txt"));
     let log = launch.logs.join("launcher-output.txt");
     fs::write(&log, format!("=== Overnight started {start_time} ===\n"))?;
-    let caps = launch.probe_capabilities(Some(&PREPARATION));
+    let caps = launch.probe_capabilities(&PREPARATION);
     let mut restarts = 0;
     let mut initial_made = None;
     let initial = launch.cache_status(caps, &PREPARATION);

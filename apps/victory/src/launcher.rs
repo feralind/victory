@@ -3,9 +3,12 @@
 mod cache;
 mod choices;
 mod overnight;
+mod probe;
 mod status;
-pub(crate) use status::report_status;
 mod window;
+
+pub(crate) use probe::run_child as run_probe_child;
+pub(crate) use status::report_status;
 
 use std::collections::HashSet;
 use std::fs;
@@ -487,19 +490,45 @@ impl Launch {
         cmd
     }
 
-    fn capabilities(&self) -> Capabilities {
-        self.probe_capabilities(None)
+    fn probe_command(&self, exe: &Path) -> Result<Command> {
+        let mut command = self.runtime_command(&std::env::current_exe()?);
+        command.arg(probe::CHILD_ARG).arg(exe);
+        Ok(command)
     }
 
-    fn probe_capabilities(&self, cancellation: Option<&Cancellation>) -> Capabilities {
-        let help = |args: &[&str]| {
-            let mut command = self.runtime_command(&self.exe);
-            command.args(args).arg("--help");
-            let out = match cancellation {
-                Some(cancel) => cache_output(&mut command, cancel),
-                None => command.output().map_err(Into::into),
+    fn probe_output(
+        &self,
+        command: &mut Command,
+        cancellation: &Cancellation,
+        timeout: Duration,
+    ) -> Result<Option<std::process::Output>> {
+        let output = probe::output(command, cancellation, timeout)?;
+        if output.is_none() {
+            let args: Vec<_> = command.get_args().skip(1).collect();
+            let message = format!(
+                "Launcher probe timed out after {} s: {args:?}",
+                timeout.as_secs()
+            );
+            tracing::warn!("{message}");
+            if let Ok(()) = fs::create_dir_all(&self.logs)
+                && let Ok(mut log) = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(self.logs.join("launcher-probes.log"))
+            {
+                let _ = writeln!(log, "{} {message}", self.stamp);
             }
-            .ok()?;
+        }
+        Ok(output)
+    }
+
+    fn probe_capabilities(&self, cancellation: &Cancellation) -> Capabilities {
+        let help = |args: &[&str]| {
+            let mut command = self.probe_command(&self.exe).ok()?;
+            command.args(args).arg("--help");
+            let out = self
+                .probe_output(&mut command, cancellation, probe::HELP_TIMEOUT)
+                .ok()??;
             out.status
                 .success()
                 .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
@@ -534,7 +563,7 @@ impl Launch {
         cancellation: &Cancellation,
     ) -> Result<(CacheHealth, String)> {
         if capabilities.warm_check {
-            let mut command = self.runtime_command(&self.exe);
+            let mut command = self.probe_command(&self.exe)?;
             command.args(["warm", "--check"]).env("VICTORY_LOG", "warn");
             if capabilities.warm_check_console {
                 command.args(["--console", &self.console]);
@@ -542,8 +571,9 @@ impl Launch {
             if capabilities.warm_check_exe {
                 command.arg(&self.game);
             }
-            let result = cache_output(&mut command, cancellation)?;
-            if result.status.success()
+            if let Some(result) =
+                self.probe_output(&mut command, cancellation, probe::CACHE_TIMEOUT)?
+                && result.status.success()
                 && let Some((counts, line)) = String::from_utf8_lossy(&result.stdout)
                     .lines()
                     .find_map(|line| Some((CheckedCache::parse(line)?, line.to_owned())))
@@ -562,7 +592,7 @@ impl Launch {
     ) -> Result<Counts> {
         let approx = !capabilities.status;
         let own = std::env::current_exe()?;
-        let mut cmd = self.runtime_command(if approx { &own } else { &self.exe });
+        let mut cmd = self.probe_command(if approx { &own } else { &self.exe })?;
         cmd.arg("launcher-status")
             .arg(
                 self.game
@@ -577,7 +607,9 @@ impl Launch {
                 cmd.env_remove("VICTORY_PARTICLE_KNEE");
             }
         }
-        let result = cache_output(&mut cmd, cancellation)?;
+        let result = self
+            .probe_output(&mut cmd, cancellation, probe::CACHE_TIMEOUT)?
+            .context("Cache status is unknown because launcher-status timed out")?;
         anyhow::ensure!(
             result.status.success(),
             "Cache status check failed: {}",
@@ -588,20 +620,6 @@ impl Launch {
             .find_map(Counts::parse)
             .context("the build did not report its cache status")
     }
-}
-
-fn cache_output(
-    command: &mut Command,
-    cancellation: &Cancellation,
-) -> Result<std::process::Output> {
-    anyhow::ensure!(!cancellation.requested(), "cache check cancelled");
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("starting the cache status check")?;
-    let _guard = attach_job(&mut child, cancellation)?;
-    Ok(child.wait_with_output()?)
 }
 
 fn job_env(c: &Choices, game_dir: &Path, cache: &Path, stamp: &str) -> Env {
@@ -647,7 +665,7 @@ fn start(window: HWND, requested: Vec<Job>, c: Choices) {
             fs::create_dir_all(&launch.logs)?;
             let auto = requested.last() == Some(&Job::Play) && c.prepare;
             let capabilities = if auto || requested != [Job::Play] {
-                launch.capabilities()
+                launch.probe_capabilities(&PREPARATION)
             } else {
                 Capabilities::default()
             };

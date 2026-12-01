@@ -205,6 +205,10 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    if let Some(result) = launcher::run_probe_child() {
+        return result;
+    }
     victory_core::logging::init("info");
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
