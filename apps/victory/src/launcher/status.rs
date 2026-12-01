@@ -22,7 +22,7 @@ pub(super) struct Counts {
 }
 
 impl Counts {
-    fn line(self) -> String {
+    pub(super) fn line(self) -> String {
         let mut line = format!(
             "CACHE_STATUS {} {} {} {} {} {}",
             self.translated,

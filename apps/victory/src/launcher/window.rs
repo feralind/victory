@@ -39,11 +39,11 @@ use super::choices::{
     AMBIENT_FILTER, Build, CARD_AWAKE, COPIES, CPU_SETS, Choices, DESCRIPTORS, DSP_PHONE_FIX,
     DSTORAGE_LOG_PATH, Env, FG_SENT_AHEAD, FILL_GPU_STAGE_VERIFY, LIGHT_LOG, MEMORY, NO_ECOQOS,
     PIPELINES, SAFE_GROUPS, SKIP_BINK, SUBMISSIONS, SUBMIT_SPLIT, Switches, TEXTURE_NO_WAIT,
-    TEXTURES, THIN, TITLE_PRIORITIES, extra, game_path, same_path,
+    TEXTURES, THIN, TITLE_PRIORITIES, WhenFinished, extra, game_path, same_path,
 };
 use super::{
     BUSY, CACHE_INSPECTION, CANCELLED_CODE, Cache, CacheHealth, Capabilities, Job, Launch,
-    Progress, TITLE, WARM_ALL_NOTE, build_cache, cancel, fmt_num, keep, start, wide,
+    Progress, TITLE, WARM_ALL_NOTE, build_cache, cancel, fmt_num, keep, overnight, start, wide,
 };
 
 /// A job is over: its exit code, and what it was.
@@ -51,6 +51,7 @@ pub(super) const DONE: u32 = WM_APP + 1;
 const UPDATE_PROGRESS: u32 = WM_APP + 2;
 const HIDE_MAIN: u32 = WM_APP + 3;
 const CACHE_UPDATED: u32 = WM_APP + 4;
+const OVERNIGHT_DONE: LPARAM = -1;
 const CACHE_TIMER: usize = 1;
 const PROGRESS_TIMER: usize = 2;
 const BUILD_HELP: &str = "Choose the Valhalla executable used to play and prepare the cache.";
@@ -171,6 +172,9 @@ enum What {
     Shaders,
     Warm,
     WarmAll,
+    Overnight,
+    WhenFinished,
+    UsePc,
     ToolsLogs,
     StatusArea,
     Play,
@@ -843,8 +847,8 @@ const WIDGETS: &[Widget] = &[
         Tab::Tools,
         Kind::Switch,
         "Translate and warm before playing",
-        265,
-        37,
+        260,
+        26,
         "Translate the game archives and warm used pipelines when the current build or settings need it.",
     ),
     row(
@@ -852,36 +856,61 @@ const WIDGETS: &[Widget] = &[
         Tab::Tools,
         Kind::Switch,
         "Keep old build caches",
-        305,
-        37,
+        288,
+        26,
         "Keep caches whose builds are no longer listed, including caches from before a rebuild.",
+    ),
+    row(
+        What::WhenFinished,
+        Tab::Tools,
+        Kind::Step,
+        "When finished",
+        316,
+        26,
+        "Choose what Overnight does when all stages finish. Sleep and shut down give you 60 seconds to cancel.",
+    ),
+    row(
+        What::UsePc,
+        Tab::Tools,
+        Kind::Switch,
+        "Use PC while it runs",
+        344,
+        26,
+        "Run Overnight jobs at below-normal priority to keep the PC responsive.",
     ),
     button(
         What::Shaders,
         Scope::Tab(Tab::Tools),
         "TRANSLATE",
-        [42, 416, 204, 33],
+        [42, 430, 204, 33],
         "Translate game shaders ahead of play.",
     ),
     button(
         What::Warm,
         Scope::Tab(Tab::Tools),
         "WARM USED",
-        [260, 416, 204, 33],
+        [260, 430, 204, 33],
         "Prepare pipelines seen in play.",
     ),
     button(
         What::WarmAll,
         Scope::Tab(Tab::Tools),
         "WARM ALL",
-        [478, 416, 204, 33],
+        [478, 430, 204, 33],
         "The first run can take a while.",
+    ),
+    button(
+        What::Overnight,
+        Scope::Tab(Tab::Tools),
+        "OVERNIGHT",
+        [42, 496, 204, 38],
+        "Prepares everything while you sleep: translate, warm used, warm all. Keeps the PC awake, restarts itself if it crashes, can sleep or shut down the PC when finished.",
     ),
     button(
         What::ToolsLogs,
         Scope::Tab(Tab::Tools),
         "OPEN LOGS FOLDER",
-        [42, 494, 240, 38],
+        [260, 496, 176, 38],
         "Open the folder containing launcher and game logs.",
     ),
     Widget {
@@ -1100,6 +1129,7 @@ fn step_options(what: What) -> (&'static str, &'static [(&'static str, &'static 
             "",
             &[("series-x", "Xbox Series X"), ("series-s", "Xbox Series S")],
         ),
+        What::WhenFinished => ("", WhenFinished::OPTIONS),
         What::AmbientFilter => (
             AMBIENT_FILTER,
             &[
@@ -1195,6 +1225,7 @@ fn step_index(options: &[(&str, &str)], value: &str) -> Option<usize> {
 fn values(what: What, c: &Choices) -> (Vec<String>, usize) {
     let (key, options) = step_options(what);
     let current = match what {
+        What::WhenFinished => c.when_finished.value(),
         What::Console => c.console.as_str(),
         What::Fsr if c.get(UPSCALER).is_empty() => "",
         What::Fsr if c.get(UPSCALER) != "7" => {
@@ -1227,6 +1258,7 @@ fn choose(what: What, at: usize, c: &mut Choices) {
         return;
     };
     match what {
+        What::WhenFinished => c.when_finished = WhenFinished::from_value(value),
         What::Console => c.console = value.to_owned(),
         What::Fsr => {
             c.set(UPSCALER, if value.is_empty() { "" } else { "7" });
@@ -1241,6 +1273,7 @@ fn is_on(what: What, c: &Choices) -> bool {
         What::Toggle(group) => c.on(group),
         What::Prepare => c.prepare,
         What::KeepOld => c.keep_old,
+        What::UsePc => c.use_pc,
         _ => false,
     }
 }
@@ -1300,6 +1333,13 @@ fn usable(what: What, s: &State) -> bool {
                 })
             })
         }
+        What::Overnight => {
+            idle && s.capabilities.is_some_and(|caps| {
+                caps.warm_used
+                    && caps.warm_all
+                    && (caps.shaders || s.health.is_some_and(|health| !health.needs_translate()))
+            })
+        }
         What::Build
         | What::ApplyCache
         | What::Safe
@@ -1307,6 +1347,7 @@ fn usable(what: What, s: &State) -> bool {
         | What::Browse
         | What::Toggle(_)
         | What::Prepare
+        | What::UsePc
         | What::KeepOld => idle,
         _ => true,
     }
@@ -2171,7 +2212,7 @@ fn draw_inspector(c: &Canvas, s: &State, choices: &Choices, active_idx: Option<u
 fn draw_tool_cache(c: &Canvas, s: &State) {
     c.text(
         "SHADERS & PIPELINE CACHE",
-        [42, 348, 640, 20],
+        [42, 372, 640, 17],
         13,
         700,
         INK,
@@ -2185,7 +2226,7 @@ fn draw_tool_cache(c: &Canvas, s: &State) {
         } else {
             "Checking which shaders and pipelines need work..."
         };
-        c.text(message, [42, 378, 640, 24], 12, 400, SUBTEXT, LINE);
+        c.text(message, [42, 390, 640, 24], 12, 400, SUBTEXT, LINE);
         return;
     };
     let suffix = if matches!(health, CacheHealth::Approximate(_)) {
@@ -2209,7 +2250,7 @@ fn draw_tool_cache(c: &Canvas, s: &State) {
     ] {
         c.text(
             &format!("{label}{suffix}"),
-            [x, 372, 204, 19],
+            [x, 389, 204, 19],
             13,
             700,
             INK,
@@ -2220,7 +2261,7 @@ fn draw_tool_cache(c: &Canvas, s: &State) {
         } else {
             SUBTEXT
         };
-        c.text(&detail, [x, 392, 204, 20], 12, 400, colour, LINE);
+        c.text(&detail, [x, 408, 204, 19], 12, 400, colour, LINE);
     }
 }
 
@@ -2305,11 +2346,11 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
             draw_tool_cache(c, s);
             c.text(
                 &s.choices.logs().display().to_string(),
-                [296, 494, 386, 38],
+                [448, 496, 234, 38],
                 12,
                 400,
                 SUBTEXT,
-                LINE,
+                DT_SINGLELINE | DT_VCENTER | DT_PATH_ELLIPSIS,
             );
         }
         Tab::Home => return,
@@ -2479,6 +2520,8 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
                     (0x14ffffff, HAIRLINE_SOFT_ARGB, FAINT)
                 } else if hot {
                     (0xffffffff, 0xffffffff, INK_DARK)
+                } else if w.what == What::Overnight {
+                    (0x3444_daca, 0xff00_0000 | TEAL, INK)
                 } else if needs_work {
                     match w.what {
                         What::Shaders => (0xff00_0000 | ORANGE, 0xff00_0000 | ORANGE, INK_DARK),
@@ -2523,7 +2566,9 @@ fn draw_bottom_bar(c: &Canvas, s: &State) {
     // Left: live system & launcher status strip (status headline + compact status chips + telemetry line).
     let exe_ok = game_path(&s.choices).is_file();
     let busy = BUSY.load(Ordering::Acquire);
-    let is_error = s.status.starts_with("Ended with") || s.status.starts_with("Not started");
+    let is_error = s.status.starts_with("Ended with")
+        || s.status.starts_with("Not started")
+        || s.status.starts_with("Overnight failed");
     let (dot_col, state_label, state_col) = if busy {
         (ROSE_BRIGHT, "WORKING", ROSE_BRIGHT)
     } else if !exe_ok {
@@ -2820,7 +2865,9 @@ fn paint_progress(canvas: &Canvas, p: &Progress, now: Instant, animation_ms: u12
         0xff231736,
         0xff492344,
     );
-    let title = if p.steps > 1 {
+    let title = if p.timing.is_some() {
+        format!("Overnight {}/{}  ·  {}", p.step, p.steps, p.title)
+    } else if p.steps > 1 {
         format!("Step {} of {}  \u{00b7}  {}", p.step, p.steps, p.title)
     } else {
         p.title.clone()
@@ -2830,7 +2877,16 @@ fn paint_progress(canvas: &Canvas, p: &Progress, now: Instant, animation_ms: u12
     let bar = [22, 79, 472, 9];
     canvas.round_argb(bar, 4, 0x40ffffff);
     draw_progress_fill(canvas, bar, p, animation_ms);
-    if let Some(note) = p.note {
+    if let Some(timing) = &p.timing {
+        canvas.text(
+            &timing.line(now, p.done, p.total),
+            [22, 99, 472, 39],
+            13,
+            400,
+            SUBTEXT,
+            LINE,
+        );
+    } else if let Some(note) = p.note {
         canvas.text(note, [22, 99, 472, 39], 13, 400, SUBTEXT, DT_WORDBREAK);
     }
     canvas.text(
@@ -3101,6 +3157,11 @@ pub(super) fn done(window: HWND, code: u32, job: Job) {
     unsafe { PostMessageW(window, DONE, code as WPARAM, job as LPARAM) };
 }
 
+pub(super) fn done_overnight(window: HWND) {
+    // SAFETY: a message to our window, with the overnight status already set.
+    unsafe { PostMessageW(window, DONE, 0, OVERNIGHT_DONE) };
+}
+
 /// What the window shows, with what is typed in.
 fn chosen(window: HWND) -> Choices {
     let (exe, extra) = (text(window, EXE), text(window, EXTRA));
@@ -3337,6 +3398,7 @@ fn pressed(window: HWND, n: usize, x: i32, back: bool) {
                     }
                     What::Prepare => s.choices.prepare = !s.choices.prepare,
                     What::KeepOld => s.choices.keep_old = !s.choices.keep_old,
+                    What::UsePc => s.choices.use_pc = !s.choices.use_pc,
                     _ => {}
                 }
                 s.choices
@@ -3350,7 +3412,11 @@ fn pressed(window: HWND, n: usize, x: i32, back: bool) {
         }
         Kind::Button => act(window, w.what),
     }
-    if matches!(w.kind, Kind::Step | Kind::Switch) {
+    if matches!(w.what, What::WhenFinished | What::UsePc) {
+        if let Err(error) = keep(&chosen(window)) {
+            say(window, &format!("The settings could not be saved: {error:#}"));
+        }
+    } else if matches!(w.kind, Kind::Step | Kind::Switch) {
         refresh_cache(window);
     }
     again(window);
@@ -3423,6 +3489,7 @@ fn act(window: HWND, what: What) {
         What::Shaders => vec![Job::Shaders],
         What::Warm => vec![Job::Warm],
         What::WarmAll => vec![Job::WarmAll],
+        What::Overnight => Vec::new(),
         What::Play if with(|s| s.progress.is_some()).unwrap_or(false) => {
             cancel();
             status(window, "Cancelling...");
@@ -3441,7 +3508,11 @@ fn act(window: HWND, what: What) {
     if let Err(e) = keep(&c) {
         say(window, &format!("The settings could not be saved: {e:#}"));
     }
-    start(window, jobs, c);
+    if what == What::Overnight {
+        overnight::start(window, c);
+    } else {
+        start(window, jobs, c);
+    }
     // SAFETY: edit controls of our window.
     unsafe {
         for id in [EXE, EXTRA, EXISTING_CACHE] {
@@ -3624,7 +3695,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 (
                     s.progress_window as HWND,
                     s.progress.is_some(),
-                    s.progress.as_ref().is_some_and(|p| p.total == 0),
+                    s.progress
+                        .as_ref()
+                        .is_some_and(|p| p.total == 0 || p.timing.is_some()),
                 )
             }) {
                 // SAFETY: both windows are owned by this thread.
@@ -3660,6 +3733,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 SetForegroundWindow(window);
             }
             refresh_cache(window);
+            if l == OVERNIGHT_DONE {
+                return 0;
+            }
             match code {
                 0 => status(
                     window,
@@ -3987,6 +4063,18 @@ mod tests {
     }
 
     #[test]
+    fn overnight_stepper_and_priority_round_trip_through_profiles() {
+        let mut choices = Choices::from_ini("").unwrap();
+        assert_eq!(values(What::WhenFinished, &choices).1, 0);
+        assert!(is_on(What::UsePc, &choices));
+        choose(What::WhenFinished, 2, &mut choices);
+        choices.use_pc = false;
+        let saved = Choices::from_ini(&choices.saved()).unwrap();
+        assert_eq!(saved.when_finished, WhenFinished::Shutdown);
+        assert!(!is_on(What::UsePc, &saved));
+    }
+
+    #[test]
     fn tabs_render_into_a_dib() {
         let mut token = 0;
         let startup = GdiplusStartupInput {
@@ -4036,7 +4124,7 @@ mod tests {
                     Tab::Controls => WIDGETS
                         .iter()
                         .position(|w| w.what == What::Toggle(FILL_VERIFY)),
-                    Tab::Tools => WIDGETS.iter().position(|w| w.what == What::WarmAll),
+                    Tab::Tools => WIDGETS.iter().position(|w| w.what == What::Overnight),
                     _ => first_inspectable(tab),
                 },
                 status: "Ready.".into(),
@@ -4167,6 +4255,7 @@ mod tests {
                         .into(),
                     since: None,
                     note: None,
+                    timing: None,
                 }),
             },
         ] {
@@ -4236,17 +4325,17 @@ mod tests {
             let old = SelectObject(dc, dib);
             SetBkMode(dc, TRANSPARENT as i32);
             let len = (PROGRESS_WIDTH * PROGRESS_HEIGHT * 4) as usize;
-            let render = |frame| {
+            let render = |progress, frame| {
                 let mut graphics = null_mut();
                 assert_eq!(GdipCreateFromHDC(dc, &mut graphics), Ok);
                 GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
-                paint_progress(&Canvas { graphics, dc }, &fallback, now, frame);
+                paint_progress(&Canvas { graphics, dc }, progress, now, frame);
                 GdipDeleteGraphics(graphics);
                 GdiFlush();
                 std::slice::from_raw_parts(bits.cast::<u8>(), len).to_vec()
             };
-            let first = render(300);
-            let second = render(780);
+            let first = render(&fallback, 300);
+            let second = render(&fallback, 780);
             let bar_pixel = ((82 * PROGRESS_WIDTH + 140) * 4) as usize;
             assert_ne!(
                 first[bar_pixel..bar_pixel + 3],
@@ -4255,6 +4344,26 @@ mod tests {
             if let Some(dir) = &dump_dir {
                 std::fs::write(dir.join("progress-fallback.bgra"), first).unwrap();
                 std::fs::write(dir.join("progress-fallback-later.bgra"), second).unwrap();
+                let mut overnight = Progress::pending(
+                    Job::WarmAll.name(),
+                    "12,400 / 80,000 attempted  ·  12,389 ready",
+                    None,
+                );
+                overnight.step = 3;
+                overnight.steps = 3;
+                overnight.done = 12_400;
+                overnight.total = 80_000;
+                overnight.since = None;
+                overnight.timing = Some(overnight::Timing {
+                    began: now - std::time::Duration::from_secs(1_041),
+                    attempt: now - std::time::Duration::from_secs(930),
+                    units: "pipelines",
+                });
+                std::fs::write(
+                    dir.join("progress-overnight.bgra"),
+                    render(&overnight, 300),
+                )
+                .unwrap();
             }
             SelectObject(dc, old);
             DeleteObject(dib);

@@ -2,6 +2,7 @@
 //! Adapted from ReTerryDavis/ReVIctory (925ac0a), GPL-3.0-or-later.
 mod cache;
 mod choices;
+mod overnight;
 mod status;
 pub(crate) use status::report_status;
 mod window;
@@ -49,6 +50,7 @@ struct Progress {
     detail: String,
     since: Option<Instant>,
     note: Option<&'static str>,
+    timing: Option<overnight::Timing>,
 }
 
 impl Progress {
@@ -62,6 +64,7 @@ impl Progress {
             detail: detail.into(),
             since: Some(Instant::now()),
             note,
+            timing: None,
         }
     }
 
@@ -126,6 +129,7 @@ fn parse_progress(line: &str, job: Job, step: usize, steps: usize) -> Option<Pro
                 detail,
                 since: None,
                 note: job.note(),
+                timing: None,
             })
         }
         ["warm", done, total, cached, compiled, elapsed] => {
@@ -154,6 +158,7 @@ fn parse_progress(line: &str, job: Job, step: usize, steps: usize) -> Option<Pro
                 detail,
                 since: None,
                 note: job.note(),
+                timing: None,
             })
         }
         _ => None,
@@ -425,6 +430,7 @@ struct Launch {
     stamp: String,
     cache: PathBuf,
     old_build: bool,
+    priority: u32,
 }
 
 impl Launch {
@@ -453,6 +459,7 @@ impl Launch {
             stamp,
             cache,
             old_build: build.is_old(),
+            priority: 0,
         })
     }
 
@@ -476,18 +483,23 @@ impl Launch {
         cmd.envs(&self.env)
             .current_dir(&self.cwd)
             .stdin(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW);
+            .creation_flags(CREATE_NO_WINDOW | self.priority);
         cmd
     }
 
     fn capabilities(&self) -> Capabilities {
+        self.probe_capabilities(None)
+    }
+
+    fn probe_capabilities(&self, cancellation: Option<&Cancellation>) -> Capabilities {
         let help = |args: &[&str]| {
-            let out = self
-                .runtime_command(&self.exe)
-                .args(args)
-                .arg("--help")
-                .output()
-                .ok()?;
+            let mut command = self.runtime_command(&self.exe);
+            command.args(args).arg("--help");
+            let out = match cancellation {
+                Some(cancel) => cache_output(&mut command, cancel),
+                None => command.output().map_err(Into::into),
+            }
+            .ok()?;
             out.status
                 .success()
                 .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
@@ -512,6 +524,15 @@ impl Launch {
         capabilities: Capabilities,
         cancellation: &Cancellation,
     ) -> Result<CacheHealth> {
+        self.cache_status(capabilities, cancellation)
+            .map(|(health, _)| health)
+    }
+
+    fn cache_status(
+        &self,
+        capabilities: Capabilities,
+        cancellation: &Cancellation,
+    ) -> Result<(CacheHealth, String)> {
         if capabilities.warm_check {
             let mut command = self.runtime_command(&self.exe);
             command.args(["warm", "--check"]).env("VICTORY_LOG", "warn");
@@ -523,15 +544,15 @@ impl Launch {
             }
             let result = cache_output(&mut command, cancellation)?;
             if result.status.success()
-                && let Some(counts) = String::from_utf8_lossy(&result.stdout)
+                && let Some((counts, line)) = String::from_utf8_lossy(&result.stdout)
                     .lines()
-                    .find_map(CheckedCache::parse)
+                    .find_map(|line| Some((CheckedCache::parse(line)?, line.to_owned())))
             {
-                return Ok(CacheHealth::Checked(counts));
+                return Ok((CacheHealth::Checked(counts), line));
             }
         }
-        self.approximate_counts(capabilities, cancellation)
-            .map(CacheHealth::Approximate)
+        let counts = self.approximate_counts(capabilities, cancellation)?;
+        Ok((CacheHealth::Approximate(counts), counts.line()))
     }
 
     fn approximate_counts(
@@ -680,10 +701,13 @@ fn start(window: HWND, requested: Vec<Job>, c: Choices) {
                         prep_steps,
                         &launch,
                         &prep_log,
-                        i > 0,
-                        match job {
-                            Job::Shaders => capabilities.shader_progress,
-                            _ => capabilities.warm_progress,
+                        RunOptions {
+                            append_log: i > 0,
+                            supports_progress: match job {
+                                Job::Shaders => capabilities.shader_progress,
+                                _ => capabilities.warm_progress,
+                            },
+                            ..RunOptions::default()
                         },
                         |p| window::progress(target as HWND, Some(p)),
                     )?
@@ -830,7 +854,7 @@ mod tests {
         fs::write(&done, "prior run\n")?;
         fs::write(&log, "prior log\n")?;
 
-        let mut activity = Activity::new(Job::WarmAll, 2, 3, cache.path());
+        let mut activity = Activity::new(Job::WarmAll, 2, 3, cache.path(), false);
         let p = activity.sample(cache.path()).unwrap();
         let since = p.since.unwrap();
         assert_eq!((p.step, p.steps, p.total), (2, 3, 0));
@@ -970,10 +994,11 @@ fn attach_job<'a>(
 struct Activity {
     fallback: Option<Progress>,
     warm_lengths: Option<[u64; 2]>,
+    journal: Option<overnight::Journal>,
 }
 
 impl Activity {
-    fn new(job: Job, step: usize, steps: usize, cache: &Path) -> Self {
+    fn new(job: Job, step: usize, steps: usize, cache: &Path, overnight: bool) -> Self {
         let mut progress =
             Progress::pending(job.name(), "Waiting for runtime output...", job.note());
         progress.step = step;
@@ -981,6 +1006,8 @@ impl Activity {
         Self {
             fallback: Some(progress),
             warm_lengths: matches!(job, Job::Warm | Job::WarmAll).then(|| warm_lengths(cache)),
+            journal: (overnight && matches!(job, Job::Warm | Job::WarmAll))
+                .then(|| overnight::Journal::new(cache)),
         }
     }
 
@@ -997,11 +1024,31 @@ impl Activity {
             if !detail.is_empty() {
                 progress.detail = detail;
             }
+            if self.journal.is_some()
+                && let Some(total) = overnight::warm_total(line)
+            {
+                progress.total = total;
+            }
         }
     }
 
     fn sample(&mut self, cache: &Path) -> Option<Progress> {
         let progress = self.fallback.as_mut()?;
+        if let Some(journal) = &mut self.journal {
+            progress.done += journal.records().count();
+            if progress.total > 0 || progress.done > 0 {
+                progress.detail = if progress.total > 0 {
+                    format!(
+                        "{} / {} attempted",
+                        fmt_num(progress.done),
+                        fmt_num(progress.total)
+                    )
+                } else {
+                    format!("{} attempts recorded", fmt_num(progress.done))
+                };
+                return Some(progress.clone());
+            }
+        }
         if let Some(previous) = &mut self.warm_lengths {
             let lengths = warm_lengths(cache);
             if lengths[0] > previous[0] {
@@ -1013,6 +1060,13 @@ impl Activity {
         }
         Some(progress.clone())
     }
+}
+
+#[derive(Default)]
+struct RunOptions {
+    append_log: bool,
+    supports_progress: bool,
+    overnight: bool,
 }
 
 fn warm_lengths(cache: &Path) -> [u64; 2] {
@@ -1030,8 +1084,7 @@ fn run_with_progress(
     steps: usize,
     launch: &Launch,
     log_path: &Path,
-    append_log: bool,
-    supports_progress: bool,
+    options: RunOptions,
     publish: impl Fn(Progress) + Sync,
 ) -> Result<u32> {
     let mut cmd = launch.command(job);
@@ -1043,7 +1096,7 @@ fn run_with_progress(
                 .context("the game directory was not found")?,
         );
     }
-    if supports_progress {
+    if options.supports_progress {
         cmd.arg("--progress");
     }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -1051,10 +1104,10 @@ fn run_with_progress(
     let log_file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
-        .append(append_log)
-        .truncate(!append_log)
+        .append(options.append_log)
+        .truncate(!options.append_log)
         .open(log_path)?;
-    let mut activity = Activity::new(job, step, steps, &launch.cache);
+    let mut activity = Activity::new(job, step, steps, &launch.cache, options.overnight);
     publish(activity.sample(&launch.cache).unwrap());
     let mut child = cmd
         .spawn()

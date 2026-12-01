@@ -217,6 +217,34 @@ impl Build {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum WhenFinished {
+    #[default]
+    Nothing,
+    Sleep,
+    Shutdown,
+}
+
+impl WhenFinished {
+    pub(super) const OPTIONS: &[(&str, &str)] = &[
+        ("nothing", "Do nothing"),
+        ("sleep", "Sleep PC"),
+        ("shutdown", "Shut down PC"),
+    ];
+
+    pub(super) fn from_value(value: &str) -> Self {
+        match value {
+            "sleep" => Self::Sleep,
+            "shutdown" => Self::Shutdown,
+            _ => Self::Nothing,
+        }
+    }
+
+    pub(super) fn value(self) -> &'static str {
+        Self::OPTIONS[self as usize].0
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Choices {
     pub(super) exe: String,
@@ -226,6 +254,8 @@ pub(super) struct Choices {
     pub(super) root: String,
     pub(super) keep_old: bool,
     pub(super) prepare: bool,
+    pub(super) when_finished: WhenFinished,
+    pub(super) use_pc: bool,
     pub(super) safe: bool,
     pub(super) builds: Vec<Build>,
     pub(super) selected_build: String,
@@ -242,6 +272,8 @@ impl Default for Choices {
             root: String::new(),
             keep_old: false,
             prepare: true,
+            when_finished: WhenFinished::default(),
+            use_pc: true,
             safe: false,
             builds: Vec::new(),
             selected_build: String::new(),
@@ -275,6 +307,10 @@ impl Choices {
             "CONSOLE must be series-x or series-s."
         );
         c.prepare = options.get("PREPARE").is_none_or(|v| v != "0");
+        c.when_finished = WhenFinished::from_value(
+            options.get("OVERNIGHT_WHEN_FINISHED").map_or("", String::as_str),
+        );
+        c.use_pc = options.get("OVERNIGHT_USE_PC").is_none_or(|v| v != "0");
         c.keep_old = options.get("KEEP_OLD_CACHES").is_some_and(|v| v == "1");
         c.safe = options.get("SAFE").is_some_and(|v| v == "1");
         c.selected_build = options.remove("SELECTED_BUILD").unwrap_or_default();
@@ -340,6 +376,12 @@ impl Choices {
             self.extra
         );
         use std::fmt::Write;
+        let _ = writeln!(
+            text,
+            "OVERNIGHT_WHEN_FINISHED={}",
+            self.when_finished.value()
+        );
+        let _ = writeln!(text, "OVERNIGHT_USE_PC={}", u8::from(self.use_pc));
         let _ = writeln!(text, "{FILL_VERIFY_MIGRATED}=1");
         let _ = writeln!(text, "SELECTED_BUILD={}", self.selected_build);
         for (i, build) in self.builds.iter().enumerate() {
