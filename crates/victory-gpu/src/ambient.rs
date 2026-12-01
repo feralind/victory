@@ -28,6 +28,9 @@
 //! - a number: that share of the estimate (1: all of it).
 //! - `constant:<level>`: the constant, as beloooo's fork has it.
 //!
+//! `VICTORY_AMBIENT_FILTER`: unset or `0` keeps all probe colours; `1`
+//! filters magenta and neon green, and `2` also filters blue.
+//!
 //! `VICTORY_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 //!
 //! The air of a room is lit by the same probes: without rays they hold the
@@ -329,6 +332,15 @@ fn frame_ms(role: Role) -> f32 {
     dt
 }
 
+fn filter_level() -> u32 {
+    static LEVEL: OnceLock<u32> = OnceLock::new();
+    *LEVEL.get_or_init(|| match std::env::var("VICTORY_AMBIENT_FILTER").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -356,6 +368,9 @@ cbuffer Set : register(b0) {
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; uint probe;
     float jump; float fresh; float dt; float least;
+#ifdef FILTER_PROBES
+    uint filter_level;
+#endif
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -583,6 +598,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     float3 was = unpack(light[p]);
+#ifdef FILTER_PROBES
+    bool bad = (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02)
+        || (was.g > 1.8 * max(was.r, was.b) && was.g > 0.05)
+        || (filter_level >= 2 && was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02);
+    if (bad) was = 0.0;
+#endif
     float left = dot(was, LUMA);
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
@@ -617,6 +638,7 @@ pub(crate) const CELLS_AT: u32 = CELLS as u32;
 
 struct Pass {
     root: ID3D12RootSignature,
+    filter_level: u32,
     keep: ID3D12PipelineState,
     mean: ID3D12PipelineState,
     place: ID3D12PipelineState,
@@ -633,10 +655,22 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
+fn make(
+    device: &ID3D12Device,
+    buffer: impl Fn(u64) -> Option<ID3D12Resource>,
+    filter_level: u32,
+) -> windows::core::Result<Pass> {
+    let filtered_source;
+    let source = if filter_level == 0 {
+        SOURCE
+    } else {
+        filtered_source = SOURCE.replacen("num32BitConstants=16", "num32BitConstants=17", 1);
+        &filtered_source
+    };
+    let filter_define = if filter_level == 0 { "" } else { "#define FILTER_PROBES\n" };
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("#define {part}\n{filter_define}{source}"), entry, s!("cs_5_1"))?;
         // SAFETY: plain creations.
         unsafe {
             if root.is_none() {
@@ -644,7 +678,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
                 // inside it (E_FAIL), while a description read from the
                 // source's `RS` and serialized here works, as the title's
                 // own signatures do. Every pass shares it.
-                root = Some(crate::rootstring::make(device, SOURCE)?);
+                root = Some(crate::rootstring::make(device, source)?);
             }
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
@@ -664,6 +698,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
+        filter_level,
         keep,
         mean,
         place,
@@ -681,7 +716,7 @@ fn pass() -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
         let host = host()?;
-        make(&host.device, |bytes| host.uav_buffer(bytes))
+        make(&host.device, |bytes| host.uav_buffer(bytes), filter_level())
             .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
             .ok()
     })
@@ -791,7 +826,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.stats);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 16];
+    let mut words = [0u32; 17];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -814,6 +849,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (frame_ms(role) / 1000.0).to_bits();
+    words[16] = pass.filter_level;
+    let word_count = 16 + u32::from(pass.filter_level != 0);
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -821,7 +858,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, word_count, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -905,6 +942,8 @@ mod tests {
         let Some(host) = host() else {
             return;
         };
-        make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+        for filter_level in [0, 2] {
+            make(&host.device, |bytes| host.uav_buffer(bytes), filter_level).expect("the passes");
+        }
     }
 }
