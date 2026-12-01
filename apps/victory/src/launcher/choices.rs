@@ -26,6 +26,9 @@ const XMEM_DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_UPLOAD_POOL", "1"),
     // Storefront glass A/B 2026-11-30: no RT-off glass blocks in 3 of 3 runs.
     ("VICTORY_AMBIENT_ALPHA", "2"),
+    // Research fixes: null CBV clears its slot (Marvisak 78ed12e), exact SCC (VKtory 756afbf).
+    ("VICTORY_NULL_CBV", "1"),
+    ("VICTORY_SCC_EXACT", "1"),
 ];
 
 const DEFAULTS: &[(&str, &str)] = &[
@@ -82,6 +85,8 @@ const DEFAULTS: &[(&str, &str)] = &[
     // 3-run A/B 2026-11-30: 99% of list staging uploads reused, fps unchanged.
     ("VICTORY_UPLOAD_POOL", r"1"),
     ("VICTORY_AMBIENT_ALPHA", r"2"),
+    ("VICTORY_NULL_CBV", r"1"),
+    ("VICTORY_SCC_EXACT", r"1"),
     ("VICTORY_NO_ECOQOS", r"1"),
     ("VICTORY_CPU_SETS", r"1"),
     ("VICTORY_FG_SENT_AHEAD", r"1"),
@@ -654,6 +659,8 @@ mod tests {
             (FILL_GPU_STAGE_VERIFY.into(), "0".into()),
             ("VICTORY_UPLOAD_POOL".into(), "1".into()),
             ("VICTORY_AMBIENT_ALPHA".into(), "2".into()),
+            ("VICTORY_NULL_CBV".into(), "1".into()),
+            ("VICTORY_SCC_EXACT".into(), "1".into()),
         ]);
         assert_eq!(Choices::from_ini(fixture).unwrap().environment(), expected);
 
@@ -702,6 +709,8 @@ mod tests {
                 ("VICTORY_SKIP_BINK".into(), "0".into()),
                 ("VICTORY_UPLOAD_POOL".into(), "1".into()),
                 ("VICTORY_AMBIENT_ALPHA".into(), "2".into()),
+                ("VICTORY_NULL_CBV".into(), "1".into()),
+                ("VICTORY_SCC_EXACT".into(), "1".into()),
             ])
         );
         assert_eq!(Choices::from_ini(&c.saved())?, c);
