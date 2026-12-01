@@ -648,9 +648,14 @@ impl Drop for Tiled {
 /// Keeps a two-dimensional shader view (2D or 2D array) from the levels
 /// before `first` of a texture of `levels` levels: it starts at `first` if
 /// it started before it, shows as many levels fewer (clamped to the
-/// remaining levels), and reduces `ResourceMinLODClamp` by the same shift so
-/// the effective minimum LOD stays at the same resource level.
+/// remaining levels).
 pub(crate) fn show_from(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, levels: u32) {
+    static PRESERVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let preserve = *PRESERVE.get_or_init(|| std::env::var_os("VICTORY_RZ_TILED_LOD").is_some_and(|v| v == "1"));
+    show_from_impl(desc, first, levels, preserve);
+}
+
+fn show_from_impl(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, levels: u32, preserve: bool) {
     if first >= levels {
         return;
     }
@@ -663,7 +668,9 @@ pub(crate) fn show_from(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, 
         if *mips != u32::MAX {
             *mips = mips.saturating_sub(fewer).clamp(1, levels - first);
         }
-        if *min_lod > 0.0 {
+        // With the option enabled the clamp keeps its original resource
+        // mip numbering, since the view still points at the same texture.
+        if !preserve && *min_lod > 0.0 {
             *min_lod = (*min_lod - fewer as f32).max(0.0);
         }
     };
@@ -1495,13 +1502,17 @@ void look() {
                 },
             },
         };
-        show_from(&mut srv2d, 3, 11);
+        let mut preserved = srv2d;
+        show_from_impl(&mut srv2d, 3, 11, false);
+        show_from_impl(&mut preserved, 3, 11, true);
         // SAFETY: `ViewDimension` is `TEXTURE2D`.
         let v2d = unsafe { srv2d.Anonymous.Texture2D };
         assert_eq!(v2d.MostDetailedMip, 3);
         // Clamped to remaining levels (11 - 3 = 8), not 12 - 3 = 9.
         assert_eq!(v2d.MipLevels, 8);
         assert_eq!(v2d.ResourceMinLODClamp, 0.5);
+        let kept = unsafe { preserved.Anonymous.Texture2D };
+        assert_eq!((kept.MostDetailedMip, kept.MipLevels, kept.ResourceMinLODClamp), (3, 8, 3.5));
 
         let mut srv_arr = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -1518,12 +1529,16 @@ void look() {
                 },
             },
         };
-        show_from(&mut srv_arr, 2, 11);
+        let mut preserved = srv_arr;
+        show_from_impl(&mut srv_arr, 2, 11, false);
+        show_from_impl(&mut preserved, 2, 11, true);
         // SAFETY: `ViewDimension` is `TEXTURE2DARRAY`.
         let varr = unsafe { srv_arr.Anonymous.Texture2DArray };
         assert_eq!(varr.MostDetailedMip, 2);
         assert_eq!(varr.MipLevels, 4);
         assert_eq!(varr.ResourceMinLODClamp, 0.0);
+        let kept = unsafe { preserved.Anonymous.Texture2DArray };
+        assert_eq!((kept.MostDetailedMip, kept.MipLevels, kept.ResourceMinLODClamp), (2, 4, 1.5));
     }
 
     #[test]
