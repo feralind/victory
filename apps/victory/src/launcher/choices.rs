@@ -22,6 +22,8 @@ const XMEM_DEFAULTS: &[(&str, &str)] = &[
     (AMBIENT_FILTER, "2"),
     (DSP_PHONE_FIX, "1"),
     (SKIP_BINK, "0"),
+    // 3-run A/B 2026-11-30: 99% of list staging uploads reused, fps unchanged.
+    ("VICTORY_UPLOAD_POOL", "1"),
 ];
 
 const DEFAULTS: &[(&str, &str)] = &[
@@ -647,6 +649,7 @@ mod tests {
             ("VICTORY_DSP_PHONE_FIX".into(), "1".into()),
             ("VICTORY_SKIP_BINK".into(), "0".into()),
             (FILL_GPU_STAGE_VERIFY.into(), "0".into()),
+            ("VICTORY_UPLOAD_POOL".into(), "1".into()),
         ]);
         assert_eq!(Choices::from_ini(fixture).unwrap().environment(), expected);
 
@@ -693,6 +696,7 @@ mod tests {
                 ("VICTORY_AMBIENT_FILTER".into(), "2".into()),
                 ("VICTORY_DSP_PHONE_FIX".into(), "1".into()),
                 ("VICTORY_SKIP_BINK".into(), "0".into()),
+                ("VICTORY_UPLOAD_POOL".into(), "1".into()),
             ])
         );
         assert_eq!(Choices::from_ini(&c.saved())?, c);
