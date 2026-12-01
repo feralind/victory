@@ -31,6 +31,8 @@ const XMEM_DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_SCC_EXACT", "1"),
     // fps: GPU-only write-combined output not copied back (hle-d3d12-amd 6ad8d0f).
     ("VICTORY_WC_NO_BACK", "1"),
+    // Submit path 3-run A/B 2026-12-01: +1 fps, submit lane -2.8 ms.
+    ("VICTORY_PORT_GUARD", "1"),
 ];
 
 const DEFAULTS: &[(&str, &str)] = &[
@@ -90,6 +92,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_NULL_CBV", r"1"),
     ("VICTORY_SCC_EXACT", r"1"),
     ("VICTORY_WC_NO_BACK", r"1"),
+    ("VICTORY_PORT_GUARD", r"1"),
     ("VICTORY_NO_ECOQOS", r"1"),
     ("VICTORY_CPU_SETS", r"1"),
     ("VICTORY_FG_SENT_AHEAD", r"1"),
@@ -665,6 +668,7 @@ mod tests {
             ("VICTORY_NULL_CBV".into(), "1".into()),
             ("VICTORY_SCC_EXACT".into(), "1".into()),
             ("VICTORY_WC_NO_BACK".into(), "1".into()),
+            ("VICTORY_PORT_GUARD".into(), "1".into()),
         ]);
         assert_eq!(Choices::from_ini(fixture).unwrap().environment(), expected);
 
@@ -716,6 +720,7 @@ mod tests {
                 ("VICTORY_NULL_CBV".into(), "1".into()),
                 ("VICTORY_SCC_EXACT".into(), "1".into()),
                 ("VICTORY_WC_NO_BACK".into(), "1".into()),
+                ("VICTORY_PORT_GUARD".into(), "1".into()),
             ])
         );
         assert_eq!(Choices::from_ini(&c.saved())?, c);
