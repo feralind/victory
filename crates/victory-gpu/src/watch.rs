@@ -2649,8 +2649,12 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     if len == 0 || !known_holes() {
         return;
     }
+    let blocks = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+    if guard_fast() && guards_shared().held.range(blocks.clone()).next().is_none() {
+        return;
+    }
     let g = guards();
-    let blocks: Vec<usize> = g.held.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
+    let blocks: Vec<usize> = g.held.range(blocks).collect();
     for block in blocks {
         g.held.remove(block);
         PUBLISHED.clear(block);
@@ -3044,6 +3048,11 @@ fn guards() -> std::sync::RwLockWriteGuard<'static, Guards> {
         return g;
     }
     waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn guard_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RZ_GUARD_FAST").is_some_and(|v| v == "1"))
 }
 
 /// The guards, shared (renderer port #6): what changes a block's state holds
@@ -3951,9 +3960,12 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
         }
     }
     let change = ProofChange::begin();
-    {
+    let blocks = at / BLOCK..end.div_ceil(BLOCK);
+    // The shared lookup synchronizes with guard installation. Hits still
+    // take the exclusive lock and recheck before modifying protections.
+    if !guard_fast() || guards_shared().protected.range(blocks.clone()).next().is_some() {
         let g = guards();
-        let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
+        let guarded = g.protected.range(blocks).count() as u64;
         if pages {
             WRITTEN[2].fetch_add(guarded, Relaxed);
         }
