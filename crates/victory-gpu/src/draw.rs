@@ -4504,6 +4504,7 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            let mut copies = crate::descriptor::host::TableCopies::new();
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -4516,7 +4517,7 @@ impl State {
                 if list_views
                     && !halved
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) = host.make_listed(recording, words, index, copies.as_mut())
                 {
                     let kind = group
                         .entry(k)
@@ -4546,6 +4547,9 @@ impl State {
                         listed.tabled = Some((title + k, kind.is_some()));
                         host.texture_slot_tabled(title + k, kind.is_some());
                         if kind.is_some() {
+                            if let Some(copies) = &mut copies {
+                                copies.flush(host);
+                            }
                             host.mirror_after(list, title + k, table + u64::from(k) * 32);
                         }
                     }
@@ -4600,6 +4604,9 @@ impl State {
                         {
                             host.texture_slot_tabled(title + k, kind.is_some());
                             if kind.is_some() {
+                                if let Some(copies) = &mut copies {
+                                    copies.flush(host);
+                                }
                                 host.mirror_after(list, title + k, table + u64::from(k) * 32);
                             }
                         }
@@ -4611,6 +4618,9 @@ impl State {
                         }
                     }
                 }
+            }
+            if let Some(copies) = &mut copies {
+                copies.flush(host);
             }
             made.push((slot, first * 32));
         }

@@ -3135,7 +3135,9 @@ impl HostHeap {
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
     /// ([`ListViews`]). What is known of the record in this recording;
     /// `None` (the slot is not made): not a view kept so.
-    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+    pub(crate) fn make_listed(
+        &self, recording: u64, words: [u32; 3], index: u32, mut copies: Option<&mut TableCopies>,
+    ) -> Option<Listed> {
         if self.sampler {
             return None;
         }
@@ -3170,9 +3172,9 @@ impl HostHeap {
             }
             let made = &views.made[&words];
             self.table_word(index, made.word);
-            self.copy_from(index, views.slot(made.at));
+            self.listed_copy(index, views.slot(made.at), copies.as_deref_mut());
             if made.twin && twins {
-                self.copy_from(self.raw + index, views.slot(made.at + 1));
+                self.listed_copy(self.raw + index, views.slot(made.at + 1), copies);
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
                 self.clear_twin(index);
@@ -3182,12 +3184,15 @@ impl HostHeap {
         })
     }
 
-    /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
-    /// see.
-    fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    /// Copy a ListViews source into this table, immediately or at its next flush.
+    fn listed_copy(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE, copies: Option<&mut TableCopies>) {
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(copies) = copies {
+            copies.push(self, self.cpu(to), from);
+            return;
         }
         let Some(host) = host() else { return };
         // SAFETY: a slot of our heap, and one of this thread's heap.
@@ -7167,6 +7172,66 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         let last = first + heap.dynamic - 1;
         heap.release(last, 1, false);
         assert_eq!(heap.dynamic(2), None);
+    }
+}
+
+/// Copies from stable ListViews slots into one reserved dynamic table.
+/// Each table slot and its disjoint raw twin are visited once.
+pub(crate) struct TableCopies {
+    entries: Vec<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE)>,
+}
+
+impl TableCopies {
+    const CAP: usize = 64;
+
+    pub(crate) fn new() -> Option<Self> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        ON.get_or_init(|| std::env::var_os("VICTORY_RZ_DESC_BATCH").is_some_and(|v| v == "1"))
+            .then(|| Self { entries: Vec::new() })
+    }
+
+    fn push(&mut self, heap: &HostHeap, dst: D3D12_CPU_DESCRIPTOR_HANDLE, src: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        self.entries.push((dst, src));
+        if self.entries.len() == Self::CAP {
+            self.flush(heap);
+        }
+    }
+
+    pub(crate) fn flush(&mut self, heap: &HostHeap) {
+        let Some(&(first_dst, first_src)) = self.entries.first() else { return };
+        let Some(host) = host() else {
+            self.entries.clear();
+            return;
+        };
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        let step = heap.step as usize;
+        let count = self.entries.len() as u32;
+        // SAFETY: sources are live CPU-only ListViews slots. Destinations in
+        // the reserved table and its raw twin range each occur at most once.
+        unsafe {
+            if self.entries.windows(2).all(|pair| {
+                pair[0].0.ptr + step == pair[1].0.ptr && pair[0].1.ptr + step == pair[1].1.ptr
+            }) {
+                host.device.CopyDescriptorsSimple(count, first_dst, first_src, kind);
+            } else {
+                let mut dsts = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); Self::CAP];
+                let mut sizes = [0u32; Self::CAP];
+                let mut srcs = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); Self::CAP];
+                let mut ranges = 0;
+                for (i, run) in self.entries.chunk_by(|a, b| a.0.ptr + step == b.0.ptr).enumerate() {
+                    dsts[i] = run[0].0;
+                    sizes[i] = run.len() as u32;
+                    ranges += 1;
+                }
+                for (i, &(_, src)) in self.entries.iter().enumerate() {
+                    srcs[i] = src;
+                }
+                host.device.CopyDescriptors(
+                    ranges, dsts.as_ptr(), Some(sizes.as_ptr()), count, srcs.as_ptr(), None, kind,
+                );
+            }
+        }
+        self.entries.clear();
     }
 }
 
