@@ -75,11 +75,18 @@ impl Cache {
         let (tmp, mut file) = tempfile_in(dir)?;
         let written = file.write_all(&output);
         drop(file);
-        let published = written.and_then(|()| std::fs::rename(&tmp, &path));
-        if published.is_err() {
+        if let Err(e) = written {
             let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
         }
-        published?;
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            // On Windows a reader holding the entry another thread published blocks the replace; that entry
+            // is the same output for the same key, so it stands (Marvisak a73d59e, #1324).
+            if !path.is_file() {
+                return Err(e.into());
+            }
+        }
         Ok(path)
     }
 }
@@ -115,6 +122,43 @@ fn create_tempfile_in(dir: &Path, counter: &AtomicU64) -> io::Result<(PathBuf, F
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Another thread published the entry and still reads it: the replace fails, the entry stands.
+    #[cfg(windows)]
+    #[test]
+    fn accepts_entry_published_concurrently_while_open() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        struct RacingUpper {
+            cache: Cache,
+            held: std::sync::Mutex<Option<File>>,
+        }
+
+        impl Converter for RacingUpper {
+            fn id(&self) -> &'static str {
+                "test.upper"
+            }
+            fn version(&self) -> u32 {
+                1
+            }
+            fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
+                let output = input.to_ascii_uppercase();
+                let path = self.cache.path_for(&CacheKey::new(self, input));
+                std::fs::create_dir_all(path.parent().unwrap())?;
+                std::fs::write(&path, &output)?;
+                // FILE_SHARE_READ only: readers may open it, nobody may replace it while it is held.
+                *self.held.lock().unwrap() = Some(std::fs::OpenOptions::new().read(true).share_mode(1).open(&path)?);
+                Ok(output)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = RacingUpper { cache: cache.clone(), held: std::sync::Mutex::new(None) };
+        let path = cache.get_or_convert(&conv, b"abc").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"ABC");
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "no staging file left");
+    }
 
     struct Upper {
         version: u32,
