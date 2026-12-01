@@ -2,7 +2,9 @@
 //! Adapted from ReTerryDavis/ReVIctory (925ac0a), GPL-3.0-or-later.
 mod cache;
 mod choices;
+mod ds4;
 mod overnight;
+mod pad;
 mod probe;
 mod status;
 mod window;

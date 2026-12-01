@@ -54,6 +54,8 @@ const CACHE_UPDATED: u32 = WM_APP + 4;
 const OVERNIGHT_DONE: LPARAM = -1;
 const CACHE_TIMER: usize = 1;
 const PROGRESS_TIMER: usize = 2;
+/// Polls a controller ([super::pad]) for the launcher's own screens.
+const PAD_TIMER: usize = 3;
 const BUILD_HELP: &str = "Choose the Valhalla executable used to play and prepare the cache.";
 const OLD_BUILD_HELP: &str = "F1, keyboard and mouse, and fixes work on Port and newer builds.";
 const MOUSE_LEAVE: u32 = 0x2a3;
@@ -3294,6 +3296,94 @@ fn build_menu(window: HWND, widget: &Widget) {
     save_build_choices(window, c);
 }
 
+/// The controller's presses since the last poll ([`super::pad`]).
+fn pad_presses(window: HWND) {
+    thread_local!(static PAD: std::cell::RefCell<super::pad::Pad> = Default::default());
+    for press in PAD.with(|p| p.borrow_mut().poll()) {
+        pad_press(window, press);
+    }
+}
+
+/// Rows a controller moves between on `tab`.
+fn focusable(w: &Widget, tab: Tab) -> bool {
+    w.scope == Scope::Tab(tab) && matches!(w.kind, Kind::Step | Kind::Switch | Kind::Button | Kind::BuildPicker)
+}
+
+/// One controller press: the d-pad moves between rows and steps values, A presses, LB/RB change tab,
+/// Start plays, B cancels a running job. On Home, left/right change the build.
+fn pad_press(window: HWND, press: super::pad::Press) {
+    use super::pad::Press;
+    match press {
+        Press::PrevTab | Press::NextTab => {
+            if let Some(cur) = with(|s| s.tab) {
+                switch_tab(window, if press == Press::PrevTab { cur.prev() } else { cur.next() });
+            }
+        }
+        Press::Play => {
+            if !BUSY.load(Ordering::Acquire) {
+                act(window, What::Play);
+            }
+        }
+        Press::Back => {
+            if with(|s| s.progress.is_some()).unwrap_or(false) {
+                cancel();
+                status(window, "Cancelling...");
+            }
+        }
+        Press::Up | Press::Down => {
+            with(|s| {
+                let tab = s.tab;
+                let rows: Vec<usize> =
+                    WIDGETS.iter().enumerate().filter(|(_, w)| focusable(w, tab)).map(|(i, _)| i).collect();
+                if rows.is_empty() {
+                    return;
+                }
+                let at = s.selected.and_then(|i| rows.iter().position(|&j| j == i));
+                let next = match (at, press) {
+                    (None, _) => 0,
+                    (Some(p), Press::Up) => p.saturating_sub(1),
+                    (Some(p), _) => (p + 1).min(rows.len() - 1),
+                };
+                s.selected = Some(rows[next]);
+                s.hot = None;
+            });
+            again(window);
+        }
+        Press::Left | Press::Right | Press::Accept => {
+            let (tab, selected) = with(|s| (s.tab, s.selected)).unwrap_or((Tab::Home, None));
+            let Some(i) = selected.filter(|&i| focusable(&WIDGETS[i], tab)) else {
+                if tab == Tab::Home && press != Press::Accept {
+                    cycle_build(window, press == Press::Left);
+                }
+                return;
+            };
+            let w = &WIDGETS[i];
+            match (&w.kind, press) {
+                (Kind::BuildPicker, Press::Left | Press::Right) => cycle_build(window, press == Press::Left),
+                (Kind::Step, Press::Left) => pressed(window, i, w.at[0], true),
+                (Kind::Step, _) | (_, Press::Accept) => pressed(window, i, w.at[0], false),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The next (or previous) build in the list becomes the selected one.
+fn cycle_build(window: HWND, back: bool) {
+    let mut c = chosen(window);
+    let n = c.builds.len();
+    if n == 0 {
+        return;
+    }
+    let at = c.builds.iter().position(|b| same_path(&b.exe, &c.selected_build)).unwrap_or(0);
+    c.selected_build = c.builds[if back { (at + n - 1) % n } else { (at + 1) % n }].exe.clone();
+    with(|s| {
+        s.cache = None;
+        s.capabilities = None;
+    });
+    save_build_choices(window, c);
+}
+
 fn save_build_choices(window: HWND, c: Choices) {
     if let Err(error) = keep(&c) {
         say(window, &format!("Could not save build settings: {error:#}"));
@@ -3646,6 +3736,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             inspect_cache(window);
             0
         }
+        WM_TIMER if w == PAD_TIMER => {
+            pad_presses(window);
+            0
+        }
         WM_TIMER if w == PROGRESS_TIMER => {
             if let Some(dialog) = with(|s| s.progress_window as HWND) {
                 again(dialog);
@@ -3931,6 +4025,7 @@ pub(super) fn run(first: Choices, current: String) -> Result<()> {
         edits(window);
         sync_edits(window, Tab::Home);
         show(window, first);
+        SetTimer(window, PAD_TIMER, 50, None);
         ShowWindow(window, SW_SHOW);
         let mut message = MSG::default();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
