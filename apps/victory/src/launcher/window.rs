@@ -33,9 +33,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::choices::{
-    Build, COPIES, CPU_SETS, Choices, DESCRIPTORS, FG_SENT_AHEAD, MEMORY, NO_ECOQOS, PIPELINES,
-    SAFE_GROUPS, SUBMISSIONS, SUBMIT_SPLIT, Switches, TEXTURES, THIN, TITLE_PRIORITIES, game_path,
-    same_path,
+    AMBIENT_FILTER, Build, COPIES, CPU_SETS, Choices, DESCRIPTORS, DSP_PHONE_FIX, FG_SENT_AHEAD,
+    MEMORY, NO_ECOQOS, PIPELINES, SAFE_GROUPS, SKIP_BINK, SUBMISSIONS, SUBMIT_SPLIT, Switches,
+    TEXTURES, THIN, TITLE_PRIORITIES, game_path, same_path,
 };
 use super::{
     BUSY, CANCELLED_CODE, Cache, Capabilities, Counts, Job, Launch, Progress, TITLE, build_cache,
@@ -49,8 +49,7 @@ const HIDE_MAIN: u32 = WM_APP + 3;
 const CACHE_UPDATED: u32 = WM_APP + 4;
 const CACHE_TIMER: usize = 1;
 const BUILD_HELP: &str = "Choose the Valhalla executable used to play and prepare the cache.";
-const OLD_BUILD_HELP: &str =
-    "F1, keyboard and mouse, and picture-fix switches work on Port and newer builds.";
+const OLD_BUILD_HELP: &str = "F1, keyboard and mouse, and fixes work on Port and newer builds.";
 const MOUSE_LEAVE: u32 = 0x2a3;
 const EXE: i32 = 100;
 const EXTRA: i32 = 101;
@@ -141,6 +140,8 @@ enum What {
     Output,
     Cap,
     Console,
+    AmbientFilter,
+    SkipBink,
     Deadzone,
     MarkKey,
     Spike,
@@ -493,7 +494,7 @@ const WIDGETS: &[Widget] = &[
         Kind::Switch,
         "Thin bake",
         104,
-        44,
+        34,
         "Bake two stages of thin command lists.",
     ),
     row(
@@ -501,8 +502,8 @@ const WIDGETS: &[Widget] = &[
         Tab::Fixes,
         Kind::Switch,
         "Render XOR",
-        152,
-        44,
+        141,
+        34,
         "Enable the upstream render XOR fix.",
     ),
     row(
@@ -510,8 +511,8 @@ const WIDGETS: &[Widget] = &[
         Tab::Fixes,
         Kind::Switch,
         "Immediate unordered uploads",
-        200,
-        44,
+        178,
+        34,
         "Refresh small unordered uploads immediately, up to 1024 KiB.",
     ),
     row(
@@ -519,8 +520,8 @@ const WIDGETS: &[Widget] = &[
         Tab::Fixes,
         Kind::Switch,
         "Shore rendering",
-        248,
-        44,
+        215,
+        34,
         "Enable the upstream shore rendering fix.",
     ),
     row(
@@ -528,8 +529,8 @@ const WIDGETS: &[Widget] = &[
         Tab::Fixes,
         Kind::Switch,
         "Texture write baseline",
-        296,
-        44,
+        252,
+        34,
         "Track the baseline when the title writes a texture.",
     ),
     row(
@@ -537,8 +538,8 @@ const WIDGETS: &[Widget] = &[
         Tab::Fixes,
         Kind::Switch,
         "Unsent texture writes",
-        344,
-        44,
+        289,
+        34,
         "Account for texture writes on lists waiting to be sent.",
     ),
     row(
@@ -546,8 +547,8 @@ const WIDGETS: &[Widget] = &[
         Tab::Fixes,
         Kind::Switch,
         "Texture card copies",
-        392,
-        44,
+        326,
+        34,
         "Track texture copies made on the GPU.",
     ),
     row(
@@ -555,9 +556,36 @@ const WIDGETS: &[Widget] = &[
         Tab::Fixes,
         Kind::Switch,
         "Raw twin bounds",
-        440,
-        44,
+        363,
+        34,
         "Limit raw constant-buffer twins to the valid source range.",
+    ),
+    row(
+        What::AmbientFilter,
+        Tab::Fixes,
+        Kind::Step,
+        "Ambient light filter",
+        430,
+        34,
+        "Filter stray green and magenta light probes. The third option also filters blue probes.",
+    ),
+    row(
+        What::Toggle(PHONE_AUDIO),
+        Tab::Fixes,
+        Kind::Switch,
+        "Phone call audio",
+        468,
+        34,
+        "Restore audio from otherwise silent phone callers.",
+    ),
+    row(
+        What::SkipBink,
+        Tab::Fixes,
+        Kind::Step,
+        "Skip Bink movies",
+        506,
+        34,
+        "Skip one-shot logo and intro movies. All also skips looping menu backgrounds.",
     ),
     row(
         What::Toggle(KBM),
@@ -723,6 +751,7 @@ const TEXTURE_BASELINE: Switches = &[("VICTORY_UP_TEXTURE_WRITE_BASELINE", "1", 
 const TEXTURE_UNSENT: Switches = &[("VICTORY_UP_TEXTURE_UNSENT", "1", "")];
 const TEXTURE_COPIES: Switches = &[("VICTORY_UP_TEXTURE_CARD_COPIES", "1", "")];
 const RAW_TWIN_BOUNDS: Switches = &[("VICTORY_UP_RAW_TWIN_BOUNDS", "1", "")];
+const PHONE_AUDIO: Switches = &[(DSP_PHONE_FIX, "1", "0")];
 const KBM: Switches = &[("VICTORY_KBM", "1", "0")];
 const LIVE: Switches = &[("VICTORY_LIVE", "1", "0")];
 const PANEL: Switches = &[("VICTORY_PANEL", "1", "0")];
@@ -824,6 +853,18 @@ fn step_options(what: What) -> (&'static str, &'static [(&'static str, &'static 
             "",
             &[("series-x", "Xbox Series X"), ("series-s", "Xbox Series S")],
         ),
+        What::AmbientFilter => (
+            AMBIENT_FILTER,
+            &[
+                ("0", "Off"),
+                ("1", "Green+magenta"),
+                ("2", "Green+magenta+blue"),
+            ],
+        ),
+        What::SkipBink => (
+            SKIP_BINK,
+            &[("0", "Off"), ("1", "Intro movies"), ("all", "All")],
+        ),
         What::Deadzone => (
             "VICTORY_PAD_DEADZONE",
             &[
@@ -880,7 +921,7 @@ fn values(what: What, c: &Choices) -> (Vec<String>, usize) {
             return (values, options.len());
         }
         What::Fsr if c.get(SCALE).is_empty() => "0.6667",
-        What::Framegen if c.get(key).is_empty() => "0",
+        What::Framegen | What::AmbientFilter | What::SkipBink if c.get(key).is_empty() => "0",
         _ => c.get(key),
     };
     let mut values = options
@@ -952,6 +993,8 @@ fn usable(what: What, s: &State) -> bool {
         | What::Output
         | What::Cap
         | What::Console
+        | What::AmbientFilter
+        | What::SkipBink
         | What::Deadzone
         | What::MarkKey
         | What::Spike
@@ -967,7 +1010,9 @@ fn widget_help(w: &Widget, s: &State) -> &'static str {
         {
             OLD_BUILD_HELP
         }
-        What::Toggle(_) if s.tab == Tab::Fixes && s.choices.build().is_some_and(Build::is_old) => {
+        What::Toggle(_) | What::AmbientFilter | What::SkipBink
+            if s.tab == Tab::Fixes && s.choices.build().is_some_and(Build::is_old) =>
+        {
             OLD_BUILD_HELP
         }
         What::Shaders if s.capabilities.is_some_and(|caps| !caps.shaders) => {
@@ -1789,7 +1834,10 @@ fn draw_settings_stage(c: &Canvas, s: &State) {
             );
             c.text("PRESETS", [42, 450, 640, 20], 13, 700, INK, LINE);
         }
-        Tab::Fixes => c.text("PICTURE FIXES", [42, 74, 640, 22], 13, 700, INK, LINE),
+        Tab::Fixes => {
+            c.text("PICTURE FIXES", [42, 74, 640, 22], 13, 700, INK, LINE);
+            c.text("XMEM FIXES", [42, 405, 640, 20], 13, 700, INK, LINE);
+        }
         Tab::Controls => {
             c.text("CONTROLS", [42, 70, 640, 20], 13, 700, INK, LINE);
             c.text("DEBUG", [42, 182, 640, 20], 13, 700, INK, LINE);
@@ -3352,6 +3400,8 @@ mod tests {
             What::Cap,
             What::Console,
             What::Output,
+            What::AmbientFilter,
+            What::SkipBink,
             What::Deadzone,
             What::MarkKey,
             What::Spike,
@@ -3369,6 +3419,25 @@ mod tests {
     }
 
     #[test]
+    fn xmem_fixes_save_and_pass_the_selected_values() {
+        let mut choices = Choices::default();
+        assert_eq!(values(What::AmbientFilter, &choices).1, 2);
+        assert_eq!(values(What::SkipBink, &choices).1, 0);
+        assert!(choices.on(PHONE_AUDIO));
+
+        choose(What::AmbientFilter, 0, &mut choices);
+        choose(What::SkipBink, 2, &mut choices);
+        choices.set_group(PHONE_AUDIO, false);
+
+        let saved = Choices::from_ini(&choices.saved()).unwrap();
+        assert_eq!(saved, choices);
+        let env = saved.environment();
+        assert_eq!(env[AMBIENT_FILTER], "0");
+        assert_eq!(env[DSP_PHONE_FIX], "0");
+        assert_eq!(env[SKIP_BINK], "all");
+    }
+
+    #[test]
     fn tabs_render_into_a_dib() {
         let mut token = 0;
         let startup = GdiplusStartupInput {
@@ -3383,7 +3452,7 @@ mod tests {
         let mut sample = Choices::default();
         sample.exe = r"C:\Games\GTA6\game_scarlett_master.exe".into();
 
-        sample.selected_build = r"C:\Valhalla\target\diag\valhalla.exe".into();
+        sample.selected_build = super::super::choices::PORT_EXE.into();
         sample.builds.push(Build {
             exe: sample.selected_build.clone(),
             cache: String::new(),
@@ -3394,7 +3463,11 @@ mod tests {
                 choices: sample.clone(),
                 tab,
                 hot: None,
-                selected: first_inspectable(tab),
+                selected: if tab == Tab::Fixes {
+                    WIDGETS.iter().position(|w| w.what == What::AmbientFilter)
+                } else {
+                    first_inspectable(tab)
+                },
                 status: "Ready.".into(),
                 current: r"C:\Valhalla\target\diag\valhalla.exe".into(),
                 capabilities: Some(Capabilities {

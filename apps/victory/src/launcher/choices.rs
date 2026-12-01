@@ -9,6 +9,17 @@ use anyhow::Result;
 pub(super) type Env = BTreeMap<String, String>;
 pub(super) type Switches = &'static [(&'static str, &'static str, &'static str)];
 
+pub(super) const AMBIENT_FILTER: &str = "VICTORY_AMBIENT_FILTER";
+pub(super) const DSP_PHONE_FIX: &str = "VICTORY_DSP_PHONE_FIX";
+pub(super) const SKIP_BINK: &str = "VICTORY_SKIP_BINK";
+
+// Also apply these settings when a saved profile predates the xmem fixes.
+const XMEM_DEFAULTS: &[(&str, &str)] = &[
+    (AMBIENT_FILTER, "2"),
+    (DSP_PHONE_FIX, "1"),
+    (SKIP_BINK, "0"),
+];
+
 const DEFAULTS: &[(&str, &str)] = &[
     ("VICTORY_GAME_DIR", r"H:\GTA6\GTA6"),
     (
@@ -172,7 +183,7 @@ pub(super) struct Build {
 }
 
 const OLD_EXE: &str = r"H:\slak-fix-fill\target\diag\valhalla.exe";
-const PORT_EXE: &str = r"H:\slak-port\target\diag\valhalla.exe";
+pub(super) const PORT_EXE: &str = r"H:\slak-port\target\diag\valhalla.exe";
 
 pub(super) fn same_path(a: &str, b: &str) -> bool {
     a.replace('/', "\\")
@@ -186,7 +197,7 @@ impl Build {
         } else if same_path(&self.exe, OLD_EXE) {
             "Old build (Best)".into()
         } else if same_path(&self.exe, PORT_EXE) {
-            "Port".into()
+            "Port + xmem fixes".into()
         } else {
             let exe = std::path::Path::new(&self.exe);
             super::build_root(exe)
@@ -238,6 +249,7 @@ impl Default for Choices {
             selected_build: String::new(),
             env: DEFAULTS
                 .iter()
+                .chain(XMEM_DEFAULTS)
                 .map(|&(k, v)| (k.into(), v.into()))
                 .collect(),
         }
@@ -284,7 +296,11 @@ impl Choices {
                 });
             }
         }
-        c.env = options.into_iter().filter(|(k, _)| is_env(k)).collect();
+        c.env = XMEM_DEFAULTS
+            .iter()
+            .map(|&(key, value)| (key.to_owned(), value.to_owned()))
+            .chain(options.into_iter().filter(|(key, _)| is_env(key)))
+            .collect();
         normalize(&mut c.env);
         Ok(c)
     }
@@ -483,7 +499,8 @@ mod tests {
         let text = format!(
             "SELECTED_BUILD={exe}\nBUILD_EXE_00000000={exe}\n\
             BUILD_CACHE_00000000=%LOCALAPPDATA%\\VIctory\\custom cache\n\
-            BUILD_EXE_00000001={OLD_EXE}\nBUILD_CACHE_00000001=\n"
+            BUILD_EXE_00000001={OLD_EXE}\nBUILD_CACHE_00000001=\n\
+            BUILD_EXE_00000002={PORT_EXE}\n"
         );
         let mut choices = Choices::from_ini(&text)?;
         choices.discover_builds(exe);
@@ -492,6 +509,12 @@ mod tests {
             r"%LOCALAPPDATA%\VIctory\custom cache"
         );
         assert_eq!(choices.build().unwrap().name(exe), "This build");
+        let port = choices
+            .builds
+            .iter()
+            .find(|b| same_path(&b.exe, PORT_EXE))
+            .unwrap();
+        assert_eq!(port.name(exe), "Port + xmem fixes");
         assert!(
             choices
                 .builds
@@ -506,10 +529,10 @@ mod tests {
     }
 
     #[test]
-    fn defaults_match_slaktarn_port_ini() {
+    fn defaults_match_slaktarn_port_ini_with_xmem_fixes() {
         let fixture = include_str!("../../tests/fixtures/Slaktarn-Port.ini.txt");
         // Parse the original independently of the launcher's profile importer.
-        let expected: Env = fixture
+        let mut expected: Env = fixture
             .lines()
             .map(str::trim)
             .filter(|line| line.starts_with("VICTORY_"))
@@ -518,6 +541,11 @@ mod tests {
                 (key.trim().to_owned(), value.trim().to_owned())
             })
             .collect();
+        expected.extend([
+            ("VICTORY_AMBIENT_FILTER".into(), "2".into()),
+            ("VICTORY_DSP_PHONE_FIX".into(), "1".into()),
+            ("VICTORY_SKIP_BINK".into(), "0".into()),
+        ]);
         let defaults = Choices::default();
         assert_eq!(defaults.environment(), expected);
         assert_eq!(Choices::from_ini(fixture).unwrap().environment(), expected);
@@ -533,7 +561,12 @@ mod tests {
         assert_eq!(c.console, "series-x");
         assert_eq!(
             c.environment(),
-            Env::from([("VICTORY_FIDELITYFX_FRAMEGEN".into(), "4".into())])
+            Env::from([
+                ("VICTORY_FIDELITYFX_FRAMEGEN".into(), "4".into()),
+                ("VICTORY_AMBIENT_FILTER".into(), "2".into()),
+                ("VICTORY_DSP_PHONE_FIX".into(), "1".into()),
+                ("VICTORY_SKIP_BINK".into(), "0".into()),
+            ])
         );
         assert_eq!(Choices::from_ini(&c.saved())?, c);
         Ok(())
