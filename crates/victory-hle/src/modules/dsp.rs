@@ -28,6 +28,10 @@
 //! 6 s stereo response takes about 0.6 ms per 1024-frame block, 21 ms of
 //! sound, in a release build).
 //!
+//! `VICTORY_DSP_PHONE_FIX=1` makes short responses (up to 65,536 floats
+//! per channel) in auto mode pass their input through at 5x gain, clipped
+//! to [-1, 1]. Unset, auto mode uses the original convolution path.
+//!
 //! After ReTerryDavis/ReVIctory's `dsp.rs` (zeex64; main 925ac0a3, GPL-3.0,
 //! as this).
 //!
@@ -99,6 +103,14 @@ fn max_ir_seconds() -> f32 {
     })
 }
 
+fn phone_fix() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_DSP_PHONE_FIX").is_some_and(|v| v == "1"))
+}
+
+const PHONE_IR_FLOATS: u32 = 0x1_0000;
+const PHONE_GAIN: f32 = 5.0;
+
 /// The DSP runs at 48 kHz.
 const RATE: f32 = 48_000.0;
 
@@ -161,6 +173,7 @@ pub struct Stream {
 enum Work {
     Silence,
     Dry,
+    PhonePassthrough,
     Convolve(Box<Convolver>),
 }
 
@@ -198,7 +211,7 @@ impl Flow {
 }
 
 /// What a convolution stream does with `ir`, logged.
-fn convolution_work(desc: &StreamDesc, id: u32) -> Work {
+fn convolution_work(desc: &StreamDesc, id: u32, mode: Mode, phone_fix: bool) -> Work {
     let (options, frames, channels, ir_floats, ir) = (
         desc.options,
         desc.frames,
@@ -206,6 +219,10 @@ fn convolution_work(desc: &StreamDesc, id: u32) -> Work {
         desc.ir_floats,
         desc.ir,
     );
+    if phone_fix && mode == Mode::Auto && ir_floats <= PHONE_IR_FLOATS {
+        tracing::debug!(stream = id, ir_floats, "audio DSP: short convolution passes through with gain");
+        return Work::PhonePassthrough;
+    }
     let ir_channels = if options & STEREO_RESPONSE != 0 { 2 } else { 1 };
     let ir: &[f32] = if ir.is_null() || ir_floats == 0 {
         &[]
@@ -216,7 +233,6 @@ fn convolution_work(desc: &StreamDesc, id: u32) -> Work {
     };
     let p = frames as usize;
     let analysis = convolve::analyse(ir, ir_channels, p);
-    let mode = mode();
     let layout = match mode {
         Mode::Auto => analysis.layout,
         Mode::Samples => Some(match analysis.layout {
@@ -243,6 +259,7 @@ fn convolution_work(desc: &StreamDesc, id: u32) -> Work {
     let (what, partitions) = match &work {
         Work::Silence => ("silence", 0),
         Work::Dry => ("dry", 0),
+        Work::PhonePassthrough => ("phone passthrough", 0),
         Work::Convolve(c) => ("convolved", c.partitions()),
     };
     let head: Vec<f32> = ir.iter().take(6).copied().collect();
@@ -389,7 +406,7 @@ pub extern "system" fn XDspActivate(
     }
     let id = ACTIVATIONS.fetch_add(1, Ordering::Relaxed);
     let work = if kind == CONVOLUTION {
-        convolution_work(desc, id)
+        convolution_work(desc, id, mode(), phone_fix())
     } else {
         Work::Silence
     };
@@ -459,13 +476,11 @@ pub extern "system" fn XDspSubmitCommand(
     if !command.output.is_null() {
         let frames = stream.frames as usize;
         let samples = frames * stream.channels as usize;
-        // SAFETY: the title's output buffer holds one block of the stream,
-        // one channel after the other when deinterleaved, else interleaved.
-        let output = unsafe { std::slice::from_raw_parts_mut(command.output, samples) };
         let interleaved = stream.interleaved;
         let has_input = !command.input.is_null();
         if has_input {
-            // SAFETY: as the output; copied into `in_scratch` first since `input` may alias `output`.
+            // SAFETY: the title's input buffer holds one block of the stream.
+            // Copy before borrowing the output, since the buffers may overlap.
             let raw_in = unsafe { std::slice::from_raw_parts(command.input, samples) };
             stream.in_scratch.resize(samples, 0.0);
             if interleaved {
@@ -487,6 +502,11 @@ pub extern "system" fn XDspSubmitCommand(
             (Work::Convolve(conv), true) => {
                 conv.process(&stream.in_scratch, &mut stream.out_scratch, ramp);
             }
+            (Work::PhonePassthrough, true) => {
+                for (out, &input) in stream.out_scratch.iter_mut().zip(&stream.in_scratch) {
+                    *out = (input * PHONE_GAIN).clamp(-1.0, 1.0);
+                }
+            }
             (Work::Dry, true) => {
                 for ch in 0..stream.channels as usize {
                     let base = ch * frames;
@@ -501,6 +521,8 @@ pub extern "system" fn XDspSubmitCommand(
                 stream.out_scratch.fill(0.0);
             }
         }
+        // SAFETY: the title's output buffer holds one block of the stream.
+        let output = unsafe { std::slice::from_raw_parts_mut(command.output, samples) };
         if interleaved {
             let (left, right) = stream.out_scratch.split_at(frames);
             for (i, pair) in output.chunks_exact_mut(2).enumerate() {
@@ -589,6 +611,21 @@ mod tests {
         let (completed, result) = unsafe { ((*status).completed, (*status).result) };
         assert_eq!((completed, result), (ticket, S_OK));
         assert!(output.iter().all(|&s| s == 0.0));
+
+        // The opt-in bypasses that silent response with gain and clipping,
+        // including when the title submits the same buffer in both slots.
+        // SAFETY: this test owns the live stream returned by activation.
+        unsafe { (*stream).work = convolution_work(&desc, 0, Mode::Auto, true) };
+        for (sample, value) in output.iter_mut().zip([0.1, -0.1, 0.5, -0.5].into_iter().cycle()) {
+            *sample = value;
+        }
+        let command = Command {
+            input: output.as_ptr(),
+            output: output.as_mut_ptr(),
+            ..command
+        };
+        assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+        assert!(output.chunks_exact(4).all(|s| s == [0.5, -0.5, 1.0, -1.0]));
         assert_eq!(XDspDeactivate(stream), S_OK);
 
         // A response that delays by 3 samples and halves, given in place
